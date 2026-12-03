@@ -298,6 +298,58 @@ pub(crate) fn refresh(state: &mut State) {
     }
 }
 
+const MIN_INITIAL_POSTINGS: usize = 30;
+const MAX_INITIAL_PAGES: usize = 4;
+
+pub fn should_fill_more_initial(
+    postings_len: usize,
+    has_next_page: bool,
+    pages_fetched: usize,
+) -> bool {
+    postings_len < MIN_INITIAL_POSTINGS && has_next_page && pages_fetched < MAX_INITIAL_PAGES
+}
+
+pub fn collect_initial_pages<F>(mut fetch_page: F) -> Result<BoxPage, String>
+where
+    F: FnMut(Option<&str>) -> Result<BoxPage, String>,
+{
+    let first = fetch_page(None)?;
+    let mut seen = std::collections::HashSet::new();
+    let mut postings = Vec::new();
+    for posting in first.postings {
+        if seen.insert(posting.id) {
+            postings.push(posting);
+        }
+    }
+    let mut next_page = first.next_page;
+    let mut pages_fetched = 1;
+
+    while should_fill_more_initial(postings.len(), next_page.is_some(), pages_fetched) {
+        let Some(cursor) = next_page.clone() else {
+            break;
+        };
+        let Ok(page) = fetch_page(Some(&cursor)) else {
+            break;
+        };
+        for posting in page.postings {
+            if seen.insert(posting.id) {
+                postings.push(posting);
+            }
+        }
+        next_page = page.next_page;
+        pages_fetched += 1;
+    }
+
+    Ok(BoxPage {
+        postings,
+        next_page,
+    })
+}
+
+pub fn fetch_initial_box_page(cli: &HeyCli, mailbox: Mailbox) -> Result<BoxPage, String> {
+    collect_initial_pages(|page| cli.box_page(mailbox, page))
+}
+
 pub fn load_mail(state: &mut State, reload_preview: bool) {
     state.mail_seq = state.mail_seq.wrapping_add(1);
     let seq = state.mail_seq;
@@ -327,7 +379,7 @@ pub fn load_mail(state: &mut State, reload_preview: bool) {
             });
         }
 
-        let result = cli.box_page(mailbox, None);
+        let result = fetch_initial_box_page(&cli, mailbox);
         handle.update(move |state, _| {
             if state.mail_seq != seq || state.mailbox != mailbox {
                 return;

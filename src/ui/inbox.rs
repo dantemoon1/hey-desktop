@@ -112,17 +112,109 @@ pub(crate) fn imbox_zero_band(k: &'static Kit) -> El {
         )
 }
 
+fn skeleton_bar(width: f32, height: f32, radius: f32, color: rune::Color) -> El {
+    el().role("none")
+        .w(width)
+        .h(height)
+        .shrink()
+        .radius(radius)
+        .fill(color)
+}
+
+fn skeleton_group_header_row(k: &'static Kit) -> El {
+    let c = &k.c;
+    row()
+        .role("none")
+        .w_full()
+        .h(LIST_ROW_HEIGHT)
+        .shrink()
+        .pt(14.0)
+        .pb(4.0)
+        .pl(LIST_LEFT_GUTTER)
+        .pr(20.0)
+        .child(skeleton_bar(56.0, 10.0, 3.0, c.layer_01))
+}
+
+fn skeleton_posting_row(index: usize, k: &'static Kit) -> El {
+    const SENDER_WIDTHS: [f32; 5] = [108.0, 134.0, 96.0, 146.0, 118.0];
+    const SUBJECT_WIDTHS: [f32; 5] = [210.0, 260.0, 180.0, 240.0, 290.0];
+
+    let c = &k.c;
+    let sender_width = SENDER_WIDTHS[index % SENDER_WIDTHS.len()];
+    let subject_width = SUBJECT_WIDTHS[index % SUBJECT_WIDTHS.len()];
+
+    row()
+        .key(format!("skeleton-row-{index}"))
+        .role("none")
+        .w_full()
+        .h(LIST_ROW_HEIGHT)
+        .shrink()
+        .pl(LIST_LEFT_GUTTER)
+        .pr(20.0)
+        .center_y()
+        .gap(12.0)
+        .child(el().role("none").w(6.0).shrink())
+        .child(
+            row()
+                .role("none")
+                .w(168.0)
+                .shrink()
+                .center_y()
+                .child(skeleton_bar(sender_width, 10.0, 4.0, c.layer_01)),
+        )
+        .child(
+            row()
+                .role("none")
+                .grow(1.0)
+                .min_w(0.0)
+                .center_y()
+                .gap(8.0)
+                .child(skeleton_bar(
+                    subject_width,
+                    10.0,
+                    4.0,
+                    c.layer_02.alpha(0.75),
+                ))
+                .child(
+                    el().role("none")
+                        .grow(1.0)
+                        .max_w(220.0)
+                        .h(10.0)
+                        .radius(4.0)
+                        .fill(c.layer_01),
+                ),
+        )
+        .child(
+            row()
+                .role("none")
+                .w(68.0)
+                .shrink()
+                .center_y()
+                .child(el().grow(1.0))
+                .child(skeleton_bar(42.0, 9.0, 3.0, c.layer_01)),
+        )
+}
+
+pub(crate) fn loading_skeleton_rows(k: &'static Kit) -> El {
+    let mut rows = col()
+        .key("posting-skeleton")
+        .role("none")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .child(skeleton_group_header_row(k));
+    for index in 0..10 {
+        rows = rows.child(skeleton_posting_row(index, k));
+    }
+    rows
+}
+
 pub(crate) fn inbox_view(state: &State, k: &'static Kit, titlebar_inset: f32) -> El {
     let c = &k.c;
     let top_bar = unified_top_bar(state, k, titlebar_inset);
 
     let list_body = if state.loading_mail && state.postings.is_empty() {
-        col()
-            .key("posting-scroll")
-            .w_full()
-            .grow(1.0)
-            .center()
-            .child(text("Loading…").font(k.ty.ui).color(c.text_faint))
+        loading_skeleton_rows(k)
     } else if state.postings.is_empty() {
         let hand_ratio = brand::HAND_W as f32 / brand::HAND_H as f32;
         col()

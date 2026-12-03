@@ -6,6 +6,90 @@ fn postings(json: &str) -> Vec<Posting> {
     serde_json::from_value(value).unwrap()
 }
 
+fn page_with_ids(ids: &[i64], next_page: Option<&str>) -> BoxPage {
+    BoxPage {
+        postings: ids
+            .iter()
+            .map(|id| serde_json::from_value(serde_json::json!({"id": id})).unwrap())
+            .collect(),
+        next_page: next_page.map(str::to_owned),
+    }
+}
+
+#[test]
+fn initial_box_fetch_chains_short_pages_until_viewport_fills() {
+    let mut second_ids = vec![2];
+    second_ids.extend(3..=18);
+    let third_ids: Vec<i64> = (19..=32).collect();
+    let mut pages = std::collections::VecDeque::from([
+        page_with_ids(&[1, 2], Some("cursor-2")),
+        page_with_ids(&second_ids, Some("cursor-3")),
+        page_with_ids(&third_ids, Some("cursor-4")),
+    ]);
+    let mut requested = Vec::new();
+
+    let page = collect_initial_pages(|cursor| {
+        requested.push(cursor.map(str::to_owned));
+        Ok(pages.pop_front().unwrap())
+    })
+    .unwrap();
+
+    assert_eq!(
+        requested,
+        vec![
+            None,
+            Some("cursor-2".to_owned()),
+            Some("cursor-3".to_owned())
+        ]
+    );
+    let ids: Vec<i64> = page.postings.iter().map(|posting| posting.id).collect();
+    assert_eq!(ids, (1..=32).collect::<Vec<_>>());
+    assert_eq!(page.next_page.as_deref(), Some("cursor-4"));
+}
+
+#[test]
+fn initial_box_fetch_respects_the_page_cap() {
+    assert!(should_fill_more_initial(29, true, 1));
+    assert!(!should_fill_more_initial(30, true, 1));
+    assert!(!should_fill_more_initial(29, true, 4));
+    assert!(!should_fill_more_initial(29, false, 1));
+
+    let mut pages = std::collections::VecDeque::from([
+        page_with_ids(&[1, 2], Some("cursor-2")),
+        page_with_ids(&[3, 4], Some("cursor-3")),
+        page_with_ids(&[5, 6], Some("cursor-4")),
+        page_with_ids(&[7, 8], Some("cursor-5")),
+        page_with_ids(&[9, 10], Some("cursor-6")),
+    ]);
+    let page = collect_initial_pages(|_| Ok(pages.pop_front().unwrap())).unwrap();
+    assert_eq!(page.postings.len(), 8);
+    assert_eq!(page.next_page.as_deref(), Some("cursor-5"));
+}
+
+#[test]
+fn initial_box_fetch_keeps_the_first_page_when_a_followup_errors() {
+    let mut calls = 0;
+    let page = collect_initial_pages(|cursor| {
+        calls += 1;
+        match cursor {
+            None => Ok(page_with_ids(&[1, 2], Some("cursor-2"))),
+            Some("cursor-2") => Err("network unavailable".to_owned()),
+            other => panic!("unexpected cursor: {other:?}"),
+        }
+    })
+    .unwrap();
+
+    assert_eq!(calls, 2);
+    assert_eq!(
+        page.postings
+            .iter()
+            .map(|posting| posting.id)
+            .collect::<Vec<_>>(),
+        vec![1, 2]
+    );
+    assert_eq!(page.next_page.as_deref(), Some("cursor-2"));
+}
+
 #[test]
 fn cursor_moves_and_clamps() {
     assert_eq!(clamped_cursor(None, 3, 1), Some(1));
