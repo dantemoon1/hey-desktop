@@ -1,0 +1,25 @@
+# Local notes and tool files
+AGENTS.md
+CLAUDE.md
+.agents/
+.claude/
+/local/
+
+# Local environment and secrets
+.env
+.env.*
+!.env.example
+
+# Build and release output
+/target/
+/dist/
+/build/
+/release/
+
+# macOS
+.DS_Store
+
+# Editor files
+.vscode/
+.idea/
+*.swp
