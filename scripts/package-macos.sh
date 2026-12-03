@@ -156,79 +156,38 @@ cp "$ROOT/third-party/rune-LICENSE" "$RESOURCES/rune-LICENSE"
 cp "$ROOT/third-party/THIRD-PARTY-NOTICES.md" "$RESOURCES/THIRD-PARTY-NOTICES.md"
 
 build_app_icon() {
-  local light_src="$ROOT/assets/icon-light.png"
-  local dark_src="$ROOT/assets/icon-dark.png"
-  if [[ ! -f "$light_src" || ! -f "$dark_src" ]]; then
-    return
-  fi
-
-  local work="$ROOT/target/AppIcon.xcassets"
-  local set="$work/AppIcon.appiconset"
-  rm -rf "$work"
-  mkdir -p "$set"
-
-  local sizes=(16 32 64 128 256 512 1024)
-  for sz in "${sizes[@]}"; do
-    sips -z "$sz" "$sz" "$light_src" --out "$set/light_${sz}.png" >/dev/null
-    sips -z "$sz" "$sz" "$dark_src" --out "$set/dark_${sz}.png" >/dev/null
-  done
-
-  cat > "$set/Contents.json" <<'JSON'
-{
-  "images": [
-    {"filename": "light_16.png",   "idiom": "mac", "scale": "1x", "size": "16x16"},
-    {"filename": "dark_16.png",    "idiom": "mac", "scale": "1x", "size": "16x16", "appearances": [{"appearance": "luminosity", "value": "dark"}]},
-    {"filename": "light_32.png",   "idiom": "mac", "scale": "2x", "size": "16x16"},
-    {"filename": "dark_32.png",    "idiom": "mac", "scale": "2x", "size": "16x16", "appearances": [{"appearance": "luminosity", "value": "dark"}]},
-    {"filename": "light_32.png",   "idiom": "mac", "scale": "1x", "size": "32x32"},
-    {"filename": "dark_32.png",    "idiom": "mac", "scale": "1x", "size": "32x32", "appearances": [{"appearance": "luminosity", "value": "dark"}]},
-    {"filename": "light_64.png",   "idiom": "mac", "scale": "2x", "size": "32x32"},
-    {"filename": "dark_64.png",    "idiom": "mac", "scale": "2x", "size": "32x32", "appearances": [{"appearance": "luminosity", "value": "dark"}]},
-    {"filename": "light_128.png",  "idiom": "mac", "scale": "1x", "size": "128x128"},
-    {"filename": "dark_128.png",   "idiom": "mac", "scale": "1x", "size": "128x128", "appearances": [{"appearance": "luminosity", "value": "dark"}]},
-    {"filename": "light_256.png",  "idiom": "mac", "scale": "2x", "size": "128x128"},
-    {"filename": "dark_256.png",   "idiom": "mac", "scale": "2x", "size": "128x128", "appearances": [{"appearance": "luminosity", "value": "dark"}]},
-    {"filename": "light_256.png",  "idiom": "mac", "scale": "1x", "size": "256x256"},
-    {"filename": "dark_256.png",   "idiom": "mac", "scale": "1x", "size": "256x256", "appearances": [{"appearance": "luminosity", "value": "dark"}]},
-    {"filename": "light_512.png",  "idiom": "mac", "scale": "2x", "size": "256x256"},
-    {"filename": "dark_512.png",   "idiom": "mac", "scale": "2x", "size": "256x256", "appearances": [{"appearance": "luminosity", "value": "dark"}]},
-    {"filename": "light_512.png",  "idiom": "mac", "scale": "1x", "size": "512x512"},
-    {"filename": "dark_512.png",   "idiom": "mac", "scale": "1x", "size": "512x512", "appearances": [{"appearance": "luminosity", "value": "dark"}]},
-    {"filename": "light_1024.png", "idiom": "mac", "scale": "2x", "size": "512x512"},
-    {"filename": "dark_1024.png",  "idiom": "mac", "scale": "2x", "size": "512x512", "appearances": [{"appearance": "luminosity", "value": "dark"}]}
-  ],
-  "info": {"author": "xcode", "version": 1}
-}
-JSON
-
-  cat > "$work/Contents.json" <<'JSON'
-{"info": {"author": "xcode", "version": 1}}
-JSON
-
-  if xcrun --find actool >/dev/null 2>&1; then
+  local icon_bundle="$ROOT/assets/AppIcon.icon"
+  if xcrun --find actool >/dev/null 2>&1 && [[ -d "$icon_bundle" ]]; then
     xcrun actool \
       --compile "$RESOURCES" \
       --platform macosx \
       --minimum-deployment-target 13.0 \
       --app-icon AppIcon \
       --output-partial-info-plist "$ROOT/target/icon-info.plist" \
-      "$work" >/dev/null
-  else
-    local iconset="$ROOT/target/AppIcon.iconset"
-    rm -rf "$iconset"
-    mkdir -p "$iconset"
-    cp "$set/light_16.png"   "$iconset/icon_16x16.png"
-    cp "$set/light_32.png"   "$iconset/icon_16x16@2x.png"
-    cp "$set/light_32.png"   "$iconset/icon_32x32.png"
-    cp "$set/light_64.png"   "$iconset/icon_32x32@2x.png"
-    cp "$set/light_128.png"  "$iconset/icon_128x128.png"
-    cp "$set/light_256.png"  "$iconset/icon_128x128@2x.png"
-    cp "$set/light_256.png"  "$iconset/icon_256x256.png"
-    cp "$set/light_512.png"  "$iconset/icon_256x256@2x.png"
-    cp "$set/light_512.png"  "$iconset/icon_512x512.png"
-    cp "$set/light_1024.png" "$iconset/icon_512x512@2x.png"
-    iconutil -c icns "$iconset" -o "$RESOURCES/AppIcon.icns"
+      "$icon_bundle" >/dev/null
+    return
   fi
+
+  local dark_src="$ROOT/assets/icon-dark.png"
+  if [[ ! -f "$dark_src" ]]; then
+    return
+  fi
+
+  local iconset="$ROOT/target/AppIcon.iconset"
+  rm -rf "$iconset"
+  mkdir -p "$iconset"
+
+  sips -z 16 16     "$dark_src" --out "$iconset/icon_16x16.png" >/dev/null
+  sips -z 32 32     "$dark_src" --out "$iconset/icon_16x16@2x.png" >/dev/null
+  sips -z 32 32     "$dark_src" --out "$iconset/icon_32x32.png" >/dev/null
+  sips -z 64 64     "$dark_src" --out "$iconset/icon_32x32@2x.png" >/dev/null
+  sips -z 128 128   "$dark_src" --out "$iconset/icon_128x128.png" >/dev/null
+  sips -z 256 256   "$dark_src" --out "$iconset/icon_128x128@2x.png" >/dev/null
+  sips -z 256 256   "$dark_src" --out "$iconset/icon_256x256.png" >/dev/null
+  sips -z 512 512   "$dark_src" --out "$iconset/icon_256x256@2x.png" >/dev/null
+  sips -z 512 512   "$dark_src" --out "$iconset/icon_512x512.png" >/dev/null
+  sips -z 1024 1024 "$dark_src" --out "$iconset/icon_512x512@2x.png" >/dev/null
+  iconutil -c icns "$iconset" -o "$RESOURCES/AppIcon.icns"
 }
 
 build_app_icon
@@ -308,15 +267,69 @@ fi
 
 if [[ "$CREATE_DMG" == "1" ]]; then
   DMG_STAGE="$ROOT/target/dmg-stage"
+  DMG_MOUNT=""
+  DMG_RW="$ROOT/target/HEY-Desktop-${APP_VERSION}-macos-${HEY_CLI_ARCH}-rw.dmg"
   rm -rf "$DMG_STAGE"
-  mkdir -p "$DMG_STAGE"
+  rm -f "$DMG_RW" "$DMG_PATH"
+  mkdir -p "$DMG_STAGE/.background"
   cp -R "$APP" "$DMG_STAGE/HEY Desktop.app"
   ln -s /Applications "$DMG_STAGE/Applications"
+  cp "$ROOT/assets/dmg-background.png" "$DMG_STAGE/.background/background.png"
 
-  rm -f "$DMG_PATH"
   echo "Creating $DMG_PATH..."
-  hdiutil create -volname "HEY Desktop" -srcfolder "$DMG_STAGE" -ov -format UDZO "$DMG_PATH"
-  rm -rf "$DMG_STAGE"
+  (
+    trap 'if [[ -n "$DMG_MOUNT" ]]; then hdiutil detach "$DMG_MOUNT" -quiet >/dev/null 2>&1 || true; fi; rm -rf "$DMG_STAGE"; rm -f "$DMG_RW"' EXIT
+
+    hdiutil create -volname "HEY Desktop" -srcfolder "$DMG_STAGE" -ov -format UDRW "$DMG_RW" >/dev/null
+    ATTACH_OUTPUT="$(hdiutil attach -readwrite -noverify -noautoopen "$DMG_RW")"
+    DMG_MOUNT="$(printf '%s\n' "$ATTACH_OUTPUT" | awk '/\/Volumes\// { print substr($0, index($0, "/Volumes/")); exit }')"
+    if [[ -z "$DMG_MOUNT" ]]; then
+      echo "Could not determine the DMG mount point." >&2
+      exit 1
+    fi
+
+    osascript >/dev/null 2>&1 <<'APPLESCRIPT' || true
+tell application "Finder"
+  repeat 20 times
+    try
+      tell disk "HEY Desktop" to open
+      exit repeat
+    on error
+      delay 0.5
+    end try
+  end repeat
+  tell disk "HEY Desktop"
+    open
+    delay 0.5
+    set current view of container window to icon view
+    set toolbar visible of container window to false
+    set statusbar visible of container window to false
+    set the bounds of container window to {200, 120, 800, 528}
+    set viewOptions to the icon view options of container window
+    set arrangement of viewOptions to not arranged
+    set icon size of viewOptions to 104
+    set text size of viewOptions to 12
+    set background picture of viewOptions to file ".background:background.png"
+    set position of item "HEY Desktop.app" of container window to {170, 200}
+    set position of item "Applications" of container window to {430, 200}
+    close
+    open
+    update without registering applications
+    delay 1
+    set the bounds of container window to {200, 120, 800, 528}
+    close
+  end tell
+end tell
+APPLESCRIPT
+
+    sync
+    if ! hdiutil detach "$DMG_MOUNT" -quiet; then
+      sleep 1
+      hdiutil detach "$DMG_MOUNT" -quiet || hdiutil detach "$DMG_MOUNT" -force -quiet
+    fi
+    hdiutil convert "$DMG_RW" -format UDZO -imagekey zlib-level=9 -o "$DMG_PATH" >/dev/null
+    hdiutil verify "$DMG_PATH" >/dev/null
+  )
 
   if [[ "$SIGN_IDENTITY" != "-" ]]; then
     codesign --force --sign "$SIGN_IDENTITY" --timestamp "$DMG_PATH"

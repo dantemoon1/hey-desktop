@@ -29,15 +29,7 @@ fn setup(state: &mut State, waker: rune::Waker) {
     state.images = Some(images::Images::new(wake));
 }
 
-fn app_icon() -> rune::AppIcon {
-    rune::AppIcon::Pair {
-        light: include_bytes!("../assets/icon-light.png").to_vec(),
-        dark: include_bytes!("../assets/icon-dark.png").to_vec(),
-    }
-}
-
 fn main() {
-    let _ = rune::set_app_icon_choice(app_icon());
     let app = rune::App::new(rune::AppSpec::<State> {
         fonts: rune_theme_opencode::FONTS,
         families: rune_theme_opencode::FAMILIES,

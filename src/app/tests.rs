@@ -176,13 +176,28 @@ fn mailbox_tabs_follow_hey_shortcut_order() {
 }
 
 #[test]
-fn adaptive_app_icon_switches_between_light_and_dark_assets() {
-    let icon = crate::app_icon();
-    let light = icon.shown(false).expect("light icon bytes");
-    let dark = icon.shown(true).expect("dark icon bytes");
-    assert!(light.starts_with(b"\x89PNG\r\n\x1a\n"));
-    assert!(dark.starts_with(b"\x89PNG\r\n\x1a\n"));
-    assert_ne!(light, dark);
+fn icon_composer_bundle_references_existing_assets() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let descriptor: Value = serde_json::from_str(
+        &std::fs::read_to_string(root.join("assets/AppIcon.icon/icon.json")).unwrap(),
+    )
+    .unwrap();
+    let image_names: Vec<&str> = descriptor["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|group| group["layers"].as_array().unwrap().iter())
+        .filter_map(|layer| layer["image-name"].as_str())
+        .collect();
+    assert!(!image_names.is_empty());
+    for image_name in image_names {
+        assert!(image_name.ends_with(".png"));
+        assert!(
+            root.join("assets/AppIcon.icon/Assets")
+                .join(image_name)
+                .is_file()
+        );
+    }
 }
 
 #[test]
