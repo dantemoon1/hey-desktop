@@ -158,6 +158,7 @@ pub fn run_palette_action(state: &mut State, action: commands::Action, tx: &mut 
         commands::Action::ToggleReadOnPreview => toggle_read_on_preview(state),
         commands::Action::ToggleNotifications => toggle_notify_imbox(state),
         commands::Action::ToggleDockBadge => toggle_dock_badge(state),
+        commands::Action::CheckForUpdates => check_for_updates(state, tx),
     }
 }
 

@@ -47,6 +47,7 @@ pub enum Action {
     ToggleReadOnPreview,
     ToggleNotifications,
     ToggleDockBadge,
+    CheckForUpdates,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -110,7 +111,7 @@ fn move_command(mailbox: Mailbox) -> Command {
 
 /// Every command the palette knows, in the order they are shown before searching.
 pub fn all() -> Vec<Command> {
-    let mut commands = Vec::with_capacity(47);
+    let mut commands = Vec::with_capacity(48);
 
     commands.extend(Mailbox::ALL.into_iter().map(switch_command));
     commands.extend([
@@ -200,6 +201,12 @@ pub fn all() -> Vec<Command> {
         command(
             Action::ToggleDockBadge,
             "Toggle Dock Badge",
+            "",
+            Context::Global,
+        ),
+        command(
+            Action::CheckForUpdates,
+            "Check for Updates…",
             "",
             Context::Global,
         ),
@@ -326,9 +333,9 @@ mod tests {
                 .all(|command| command.context != Context::Mail)
         );
 
-        assert_eq!(mail.len(), 42);
-        assert_eq!(screener.len(), 22);
-        assert_eq!(global.len(), 17);
+        assert_eq!(mail.len(), 43);
+        assert_eq!(screener.len(), 23);
+        assert_eq!(global.len(), 18);
         assert_eq!(filter("   ", Context::Mail), mail);
     }
 
@@ -402,6 +409,7 @@ mod tests {
             Action::ToggleReadOnPreview,
             Action::ToggleNotifications,
             Action::ToggleDockBadge,
+            Action::CheckForUpdates,
         ];
         expected.extend(Mailbox::ALL.into_iter().map(Action::SwitchMailbox));
         expected.extend(MOVE_TARGETS.into_iter().map(Action::Move));
@@ -412,6 +420,6 @@ mod tests {
             assert!(actions.contains(action), "missing command for {action:?}");
         }
         assert_eq!(actions.len(), expected.len());
-        assert_eq!(actions.len(), 47);
+        assert_eq!(actions.len(), 48);
     }
 }

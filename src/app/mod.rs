@@ -24,7 +24,7 @@ pub use crate::hey::{
     Label, MailAccount, Mailbox, Posting, SearchResult, SenderAccount, ServerDraft, Snippet,
     Workflow, parse_search_query,
 };
-pub(crate) use crate::{commands, images, notify, reading, rich, watch};
+pub(crate) use crate::{commands, images, notify, reading, rich, updater, watch};
 pub use rune::{App, AppHandle, AppSpec, Key, KeyEvent, Mods, Spring, TextEdit, Tx, Waker};
 
 /// How long the cursor rests on a posting before its thread is fetched, so
@@ -463,6 +463,9 @@ pub struct State {
     pub dock_badge: bool,
     pub notify_permission: Option<rune_notify::Permission>,
     pub imbox_unread: u32,
+    /// Sparkle when running from a packaged macOS bundle.
+    pub updater: Option<updater::Updater>,
+    pub auto_check_updates: bool,
     /// Whether the reading pane shows the raw body instead of the cleaned pass.
     pub expand_trimmed: bool,
     /// A live reply arrived while the rich view was open; offer a reload rather
@@ -628,6 +631,8 @@ impl State {
             dock_badge,
             notify_permission: None,
             imbox_unread: 0,
+            updater: None,
+            auto_check_updates: true,
             expand_trimmed: false,
             rich_stale: false,
             account_label: None,
@@ -700,6 +705,12 @@ impl State {
 }
 
 pub fn startup(handle: AppHandle<State>, cli: HeyCli, window: rune::WindowHandle) {
+    handle.update(|state, _| {
+        if let Some(updater) = updater::Updater::start() {
+            state.auto_check_updates = updater.automatically_checks();
+            state.updater = Some(updater);
+        }
+    });
     let click_handle = handle.clone();
     notify::init(
         move |click| {
@@ -1005,6 +1016,21 @@ pub fn toggle_read_on_preview(state: &mut State) {
             "read_on_preview",
             if state.read_on_preview { "on" } else { "off" },
         );
+    }
+}
+
+pub fn check_for_updates(state: &mut State, tx: &mut Tx) {
+    if let Some(updater) = &state.updater {
+        updater.check_for_updates();
+    } else {
+        let _ = tx.open_url("https://github.com/dantemoon1/hey-desktop/releases/latest");
+    }
+}
+
+pub fn toggle_auto_check_updates(state: &mut State) {
+    if let Some(updater) = &state.updater {
+        updater.set_automatically_checks(!state.auto_check_updates);
+        state.auto_check_updates = updater.automatically_checks();
     }
 }
 

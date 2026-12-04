@@ -7,6 +7,7 @@ APP="$ROOT/dist/HEY Desktop.app"
 CONTENTS="$APP/Contents"
 MACOS="$CONTENTS/MacOS"
 RESOURCES="$CONTENTS/Resources"
+FRAMEWORKS="$CONTENTS/Frameworks"
 
 HEY_CLI_VERSION="1.7.0"
 HEY_CLI_TAG="v$HEY_CLI_VERSION"
@@ -20,6 +21,13 @@ NOTARY_PROFILE="${NOTARY_PROFILE:-}"
 CREATE_ZIP="${CREATE_ZIP:-0}"
 CREATE_DMG="${CREATE_DMG:-0}"
 APP_VERSION="${APP_VERSION:-$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT/Cargo.toml" | head -n 1)}"
+
+SPARKLE_VERSION="2.10.1"
+SPARKLE_SHA256="1a856d2a9edb8e628de88121d7be04cf0e2167f8641650b78fca00b14244cf27"
+SPARKLE_URL="https://github.com/sparkle-project/Sparkle/releases/download/${SPARKLE_VERSION}/Sparkle-${SPARKLE_VERSION}.tar.xz"
+SPARKLE_CACHE="$ROOT/target/sparkle-${SPARKLE_VERSION}"
+SPARKLE_FEED_URL="${SPARKLE_FEED_URL:-https://github.com/dantemoon1/hey-desktop/releases/latest/download/appcast.xml}"
+SPARKLE_PUBLIC_ED_KEY="${SPARKLE_PUBLIC_ED_KEY:-5HS/BJZmAzfLpoNOkaXoT85t+cYROLIIGA/g24t9n/Y=}"
 
 case "$(uname -m)" in
   arm64 | aarch64) HEY_CLI_ARCH="arm64" ;;
@@ -134,6 +142,33 @@ resolve_pinned_cli() {
   HEY_BIN="$extract_dir/hey"
 }
 
+resolve_sparkle() {
+  mkdir -p "$SPARKLE_CACHE"
+  local asset="Sparkle-${SPARKLE_VERSION}.tar.xz"
+  local archive="$SPARKLE_CACHE/$asset"
+
+  if [[ -f "$archive" ]] && ! echo "$SPARKLE_SHA256  $archive" | shasum -a 256 -c - >/dev/null 2>&1; then
+    rm -f "$archive"
+  fi
+  if [[ ! -f "$archive" ]]; then
+    echo "Downloading $asset..."
+    curl -fsSL "$SPARKLE_URL" -o "$archive.tmp"
+    mv "$archive.tmp" "$archive"
+  fi
+  echo "Verifying $asset..."
+  echo "$SPARKLE_SHA256  $archive" | shasum -a 256 -c -
+
+  local extract_dir="$SPARKLE_CACHE/extracted"
+  rm -rf "$extract_dir"
+  mkdir -p "$extract_dir"
+  tar -xJf "$archive" -C "$extract_dir"
+  if [[ ! -d "$extract_dir/Sparkle.framework/Versions/B" ]]; then
+    echo "The verified Sparkle archive did not contain Sparkle.framework." >&2
+    exit 1
+  fi
+  SPARKLE_FRAMEWORK="$extract_dir/Sparkle.framework"
+}
+
 # HEY_CLI_PATH is a development convenience only. Production builds always use
 # the pinned official release.
 if [[ -n "${HEY_CLI_PATH:-}" ]]; then
@@ -146,13 +181,17 @@ else
   resolve_pinned_cli
 fi
 
+resolve_sparkle
+
 rm -rf "$APP"
-mkdir -p "$MACOS" "$RESOURCES"
+mkdir -p "$MACOS" "$RESOURCES" "$FRAMEWORKS"
 
 cp "$BIN" "$MACOS/hey-desktop"
 cp "$HEY_BIN" "$RESOURCES/hey"
+ditto "$SPARKLE_FRAMEWORK" "$FRAMEWORKS/Sparkle.framework"
 cp "$ROOT/third-party/hey-cli-LICENSE.md" "$RESOURCES/hey-cli-LICENSE.md"
 cp "$ROOT/third-party/rune-LICENSE" "$RESOURCES/rune-LICENSE"
+cp "$ROOT/third-party/sparkle-LICENSE" "$RESOURCES/sparkle-LICENSE"
 cp "$ROOT/third-party/THIRD-PARTY-NOTICES.md" "$RESOURCES/THIRD-PARTY-NOTICES.md"
 
 build_app_icon() {
@@ -221,11 +260,22 @@ cat > "$CONTENTS/Info.plist" <<'PLIST'
   <string>13.0</string>
   <key>NSHighResolutionCapable</key>
   <true/>
+  <key>SUEnableAutomaticChecks</key>
+  <true/>
+  <key>SUFeedURL</key>
+  <string></string>
+  <key>SUPublicEDKey</key>
+  <string></string>
+  <key>SUScheduledCheckInterval</key>
+  <integer>86400</integer>
 </dict>
 </plist>
 PLIST
 
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $APP_VERSION" "$CONTENTS/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :CFBundleVersion $APP_VERSION" "$CONTENTS/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :SUFeedURL $SPARKLE_FEED_URL" "$CONTENTS/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :SUPublicEDKey $SPARKLE_PUBLIC_ED_KEY" "$CONTENTS/Info.plist"
 plutil -lint "$CONTENTS/Info.plist"
 
 # Sign the embedded CLI and the app executable explicitly, then the bundle.
@@ -235,13 +285,19 @@ CODESIGN_ARGS=(--force --sign "$SIGN_IDENTITY")
 if [[ "$SIGN_IDENTITY" != "-" ]]; then
   CODESIGN_ARGS+=(--options runtime --timestamp)
 fi
+codesign "${CODESIGN_ARGS[@]}" "$FRAMEWORKS/Sparkle.framework/Versions/B/XPCServices/Downloader.xpc"
+codesign "${CODESIGN_ARGS[@]}" "$FRAMEWORKS/Sparkle.framework/Versions/B/XPCServices/Installer.xpc"
+codesign "${CODESIGN_ARGS[@]}" "$FRAMEWORKS/Sparkle.framework/Versions/B/Autoupdate"
+codesign "${CODESIGN_ARGS[@]}" "$FRAMEWORKS/Sparkle.framework/Versions/B/Updater.app"
+codesign "${CODESIGN_ARGS[@]}" "$FRAMEWORKS/Sparkle.framework"
 codesign "${CODESIGN_ARGS[@]}" "$RESOURCES/hey"
 codesign "${CODESIGN_ARGS[@]}" "$MACOS/hey-desktop"
 codesign "${CODESIGN_ARGS[@]}" "$APP"
 
+codesign --verify --strict --verbose=2 "$FRAMEWORKS/Sparkle.framework"
 codesign --verify --strict --verbose=2 "$RESOURCES/hey"
 codesign --verify --strict --verbose=2 "$MACOS/hey-desktop"
-codesign --verify --strict --verbose=2 "$APP"
+codesign --verify --deep --strict --verbose=2 "$APP"
 
 if [[ "$NOTARIZE" == "1" ]]; then
   NOTARIZE_ZIP="$ROOT/target/HEY-Desktop-notarize.zip"

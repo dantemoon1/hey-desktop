@@ -277,12 +277,51 @@ pub(crate) fn settings_overlay(state: &State, k: &'static Kit) -> El {
                         .pb(6.0),
                 );
             }
-            rows.child(toggle_row(
+            rows = rows.child(toggle_row(
                 "setting-dock-badge",
                 "Dock badge",
                 state.dock_badge,
                 toggle_dock_badge,
-            ))
+            ));
+            if state.updater.is_some() {
+                rows = rows.child(toggle_row(
+                    "setting-auto-updates",
+                    "Check for updates automatically",
+                    state.auto_check_updates,
+                    toggle_auto_check_updates,
+                ));
+            }
+            rows.child(
+                row()
+                    .w_full()
+                    .h(34.0)
+                    .center_y()
+                    .child(
+                        text(format!("Version {}", env!("CARGO_PKG_VERSION")))
+                            .font(k.ty.ui)
+                            .color(c.text_base),
+                    )
+                    .child(el().grow(1.0))
+                    .child(
+                        k.interactive(
+                            el().key("setting-check-updates")
+                                .role("button")
+                                .label("Check for updates")
+                                .h(26.0)
+                                .px(10.0)
+                                .center()
+                                .radius(k.radius.sm)
+                                .fill(c.layer_02)
+                                .border(1.0, c.border_weak)
+                                .child(
+                                    text("Check for updates")
+                                        .font(k.ty.small)
+                                        .color(c.text_base),
+                                )
+                                .on_press_tx(check_for_updates),
+                        ),
+                    ),
+            )
         })
         .child(
             col()

@@ -1,6 +1,6 @@
 # Third-Party Notices
 
-HEY Desktop bundles the official HEY CLI v1.7.0, distributed under the MIT License; see `third-party/hey-cli-LICENSE.md`. The application is built with Rune, distributed under the MIT License; see `third-party/rune-LICENSE`.
+HEY Desktop bundles the official HEY CLI v1.7.0, distributed under the MIT License; see `third-party/hey-cli-LICENSE.md`. The application is built with Rune, distributed under the MIT License; see `third-party/rune-LICENSE`. macOS builds bundle Sparkle v2.10.1 for automatic updates, distributed under the MIT License; see `third-party/sparkle-LICENSE`.
 
 The Rust packages resolved by the locked dependency graph are listed below. License identifiers and repository links are reported by each package's published Cargo metadata.
 

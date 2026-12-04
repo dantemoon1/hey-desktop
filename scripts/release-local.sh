@@ -8,6 +8,9 @@ AD_HOC="${AD_HOC:-0}"
 ALLOW_DIRTY="${ALLOW_DIRTY:-0}"
 DRY_RUN="${DRY_RUN:-0}"
 NOTARY_PROFILE="${NOTARY_PROFILE:-}"
+SPARKLE_ACCOUNT="${SPARKLE_ACCOUNT:-hey-desktop}"
+SPARKLE_VERSION="2.10.1"
+REQUIRE_APPCAST="${REQUIRE_APPCAST:-0}"
 
 if [[ "$ALLOW_DIRTY" != "1" && "$DRY_RUN" != "1" ]]; then
   if ! git diff --quiet --ignore-submodules -- || ! git diff --cached --quiet --ignore-submodules --; then
@@ -99,10 +102,44 @@ PROFILE=release \
 DMG_PATH="dist/HEY-Desktop-${APP_VERSION}-macos-${ARCH}.dmg"
 ZIP_PATH="dist/HEY-Desktop-${APP_VERSION}-macos-${ARCH}.zip"
 SUMS_PATH="dist/SHA256SUMS.txt"
+APPCAST_PATH="dist/appcast.xml"
+rm -f "$APPCAST_PATH"
+
+if [[ "$SIGN_IDENTITY" != "-" || "$REQUIRE_APPCAST" == "1" ]]; then
+  SIGN_UPDATE="$ROOT/target/sparkle-${SPARKLE_VERSION}/extracted/bin/sign_update"
+  if [[ ! -x "$SIGN_UPDATE" ]]; then
+    echo "Sparkle sign_update is missing at $SIGN_UPDATE." >&2
+    exit 1
+  fi
+
+  echo "Signing update archive with Sparkle EdDSA key account '$SPARKLE_ACCOUNT'..."
+  ED_SIG="$("$SIGN_UPDATE" --account "$SPARKLE_ACCOUNT" -p "$ZIP_PATH" | tr -d '[:space:]')"
+  if [[ -z "$ED_SIG" ]]; then
+    echo "Sparkle did not return an EdDSA signature for $ZIP_PATH." >&2
+    exit 1
+  fi
+  "$SIGN_UPDATE" --account "$SPARKLE_ACCOUNT" --verify "$ZIP_PATH" "$ED_SIG" >/dev/null
+
+  python3 scripts/generate-appcast.py \
+    --version "$APP_VERSION" \
+    --zip "$ZIP_PATH" \
+    --url "https://github.com/dantemoon1/hey-desktop/releases/download/${TAG}/HEY-Desktop-${APP_VERSION}-macos-${ARCH}.zip" \
+    --signature "$ED_SIG" \
+    --min-system-version "13.0" \
+    --release-notes-url "https://github.com/dantemoon1/hey-desktop/releases/tag/${TAG}" \
+    --output "$APPCAST_PATH"
+fi
+
+RELEASE_ASSETS=("$DMG_PATH" "$ZIP_PATH" "$SUMS_PATH")
+if [[ -f "$APPCAST_PATH" ]]; then
+  RELEASE_ASSETS+=("$APPCAST_PATH")
+fi
 
 if [[ "$DRY_RUN" == "1" ]]; then
   echo "Dry run complete. GitHub release command not run:"
-  printf '%s\n' "gh release create \"$TAG\" \"$DMG_PATH\" \"$ZIP_PATH\" \"$SUMS_PATH\" --draft --generate-notes --title \"HEY Desktop $TAG\""
+  printf 'gh release create %q' "$TAG"
+  printf ' %q' "${RELEASE_ASSETS[@]}"
+  printf ' %s %s %s\n' "--draft" "--generate-notes" "--title \"HEY Desktop $TAG\""
   exit 0
 fi
 
@@ -115,7 +152,7 @@ if ! gh auth status >/dev/null 2>&1; then
   exit 1
 fi
 
-gh release create "$TAG" "$DMG_PATH" "$ZIP_PATH" "$SUMS_PATH" \
+gh release create "$TAG" "${RELEASE_ASSETS[@]}" \
   --draft \
   --generate-notes \
   --title "HEY Desktop $TAG"

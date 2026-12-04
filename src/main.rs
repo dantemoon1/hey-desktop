@@ -12,6 +12,9 @@ mod reading;
 #[allow(unsafe_code)]
 mod rich;
 mod ui;
+// Sparkle is dynamically loaded from the packaged macOS bundle.
+#[allow(unsafe_code)]
+mod updater;
 mod watch;
 
 pub use app::*;

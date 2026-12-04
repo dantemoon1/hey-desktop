@@ -31,7 +31,7 @@ Requires macOS 13 or later on Apple Silicon.
 2. Open the disk image and drag **HEY Desktop** into **Applications**.
 3. Launch the app and sign in with HEY in your browser.
 
-HEY Desktop is self-contained. It bundles the official MIT-licensed HEY CLI, so no Homebrew or terminal setup is required.
+HEY Desktop is self-contained. It bundles the official MIT-licensed HEY CLI, so no Homebrew or terminal setup is required. Release builds check for updates automatically with Sparkle; this can be changed in Settings.
 
 Preview builds that are not notarized may need to be opened once from Finder's context menu, or allowed in System Settings after the first launch attempt.
 
