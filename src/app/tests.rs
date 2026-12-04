@@ -307,6 +307,34 @@ fn the_cursor_follows_its_posting_across_a_refresh() {
 }
 
 #[test]
+fn refresh_anchor_only_follows_rows_the_reader_chose() {
+    let list = postings(r#"[{"id": 10}, {"id": 11}, {"id": 12}, {"id": 13}]"#);
+
+    assert_eq!(refresh_anchor(&list, Some(3), false, false, false), None);
+    assert_eq!(refresh_anchor(&list, Some(0), true, false, false), None);
+    assert_eq!(refresh_anchor(&list, Some(3), true, false, false), Some(13));
+    assert_eq!(refresh_anchor(&list, Some(0), false, true, false), Some(10));
+    assert_eq!(refresh_anchor(&list, Some(0), false, false, true), Some(10));
+}
+
+#[test]
+fn arrival_anchor_keeps_the_top_unless_the_reader_chose_a_row() {
+    let list = postings(r#"[{"id": 10}, {"id": 11}, {"id": 12}, {"id": 13}]"#);
+
+    assert_eq!(arrival_anchor(&list, Some(0), false, false, false), None);
+    assert_eq!(arrival_anchor(&list, Some(0), true, false, false), Some(10));
+    assert_eq!(arrival_anchor(&list, Some(3), true, false, false), Some(13));
+    assert_eq!(arrival_anchor(&list, Some(0), false, true, false), Some(10));
+    assert_eq!(arrival_anchor(&list, Some(0), false, false, true), Some(10));
+}
+
+#[test]
+fn cursor_for_page_pins_to_the_top_without_an_anchor_or_current_row() {
+    let list = postings(r#"[{"id": 10}, {"id": 11}]"#);
+    assert_eq!(cursor_for_page(&list, None, None), Some(0));
+}
+
+#[test]
 fn rich_webview_only_shows_when_thread_is_open_and_unobstructed() {
     assert!(should_show_rich(true, Some(42), false, false, false));
     assert!(!should_show_rich(false, Some(42), false, false, false));

@@ -89,7 +89,14 @@ pub fn bundle_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Left if state.thread_open => close_thread(state),
         Key::Right if !state.thread_open => open_bundle_thread_at(state, cursor),
         Key::Enter if !state.thread_open => open_bundle_thread_at(state, cursor),
-        Key::Text(ref text) if text == " " && !state.thread_open => {
+        Key::Text(ref text)
+            if text == " "
+                && !state.thread_open
+                && !event.mods.cmd
+                && !event.mods.ctrl
+                && !event.mods.alt
+                && !event.mods.shift =>
+        {
             open_bundle_thread_at(state, cursor)
         }
         Key::Text(ref text) if (text == "j" || text == "k") && len > 0 => {
@@ -420,7 +427,14 @@ pub fn library_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
                         }
                         return true;
                     }
-                    Key::Text(ref text) if text == " " && len > 0 => {
+                    Key::Text(ref text)
+                        if text == " "
+                            && len > 0
+                            && !event.mods.cmd
+                            && !event.mods.ctrl
+                            && !event.mods.alt
+                            && !event.mods.shift =>
+                    {
                         let posting = postings.get((*cursor).unwrap_or(0)).cloned();
                         if let Some(posting) = posting {
                             return open_library_thread(state, posting);

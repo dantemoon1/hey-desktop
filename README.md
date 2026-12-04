@@ -49,7 +49,7 @@ Alpha. Mail is ready for daily-driver evaluation and is being hardened for publi
 | Cycle sections | `Tab` / `⇧Tab` |
 | Move through mail | `↑` / `↓` or `j` / `k` |
 | Open a thread | `Enter`, `Space`, or `→` |
-| Return to the list | `Esc` or `←` |
+| Return to the list | `Esc`, `Space`, or `←` |
 | Previous / next thread | `[` / `]` |
 | Toggle rich HTML view | `o` |
 | Page or jump | `Page Up` / `Page Down`, `Home` / `End` |

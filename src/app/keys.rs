@@ -166,6 +166,7 @@ pub(crate) fn set_cursor(state: &mut State, tx: &mut Tx, index: usize) {
     let Some(posting) = state.postings.get(index) else {
         return;
     };
+    state.cursor_touched = true;
     state.cursor = Some(index);
     tx.blur();
     tx.scroll_into_view_in("posting-scroll", format!("posting-{}", posting.id));
@@ -651,13 +652,11 @@ pub fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Text(ref text) if !event.mods.cmd && !event.mods.ctrl && !event.mods.alt => match text
             .as_str()
         {
-            " " if !state.show_help => {
+            " " if !state.show_help && !event.mods.shift => {
                 if state.thread_open {
-                    page(state, tx, if event.mods.shift { -1 } else { 1 })
-                } else if !event.mods.shift {
-                    open_cursor_thread(state)
+                    close_thread(state)
                 } else {
-                    false
+                    open_cursor_thread(state)
                 }
             }
             "/" => {

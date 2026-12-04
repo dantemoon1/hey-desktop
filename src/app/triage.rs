@@ -221,6 +221,7 @@ pub fn actionable_selected_ids(postings: &[Posting], selected: &HashSet<i64>) ->
 }
 
 pub fn toggle_select_row(state: &mut State, posting_id: i64) {
+    state.cursor_touched = true;
     toggle_select_posting(&mut state.selected_ids, posting_id);
 }
 
@@ -229,6 +230,7 @@ pub fn clear_selection(state: &mut State) {
 }
 
 pub fn select_all_postings(state: &mut State) {
+    state.cursor_touched = true;
     let ids: Vec<i64> = state
         .postings
         .iter()
@@ -475,6 +477,7 @@ pub fn run_posting_action(state: &mut State, action: PostingAction) -> bool {
     if ids.is_empty() {
         return false;
     }
+    state.cursor_touched = true;
     execute_posting_actions(state, ids, action, true);
     true
 }

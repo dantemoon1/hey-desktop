@@ -370,6 +370,7 @@ pub(crate) fn posting_row(state: &State, k: &'static Kit, index: usize) -> El {
                 }
             })
             .on_secondary_press(move |state: &mut State, press, tx| {
+                state.cursor_touched = true;
                 state.cursor = Some(index);
                 if let Some(posting) = state.postings.get(index) {
                     state.selected = posting.topic_id;

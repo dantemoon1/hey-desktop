@@ -368,6 +368,8 @@ pub struct State {
     pub postings: Vec<Posting>,
     pub next_page: Option<String>,
     pub cursor: Option<usize>,
+    /// Whether the reader has explicitly chosen a row since this mailbox loaded.
+    pub cursor_touched: bool,
     pub selected: Option<i64>,
     pub selected_subject: Option<String>,
     pub thread: Vec<Entry>,
@@ -543,6 +545,7 @@ impl State {
             postings: Vec::new(),
             next_page: None,
             cursor: None,
+            cursor_touched: false,
             selected: None,
             selected_subject: None,
             thread: Vec::new(),
@@ -897,6 +900,7 @@ pub fn start_login(state: &mut State) {
                     state.postings.clear();
                     state.next_page = None;
                     state.cursor = None;
+                    state.cursor_touched = false;
                     state.screener = Screener::new();
                     state.search = SearchState::new();
                     state.screener_seq = state.screener_seq.wrapping_add(1);
@@ -932,6 +936,7 @@ pub fn sign_out(state: &mut State) {
             state.postings.clear();
             state.next_page = None;
             state.cursor = None;
+            state.cursor_touched = false;
             state.screener = Screener::new();
             state.search = SearchState::new();
             state.senders.clear();
@@ -979,6 +984,7 @@ pub fn clear_cache(state: &mut State) {
     state.postings.clear();
     state.next_page = None;
     state.cursor = None;
+    state.cursor_touched = false;
     clear_preview(state);
     show_toast(state, "Cache cleared".to_owned(), None);
     load_mail(state, false);
@@ -1138,6 +1144,7 @@ pub fn switch_account(state: &mut State, target: String, display_name: String) {
                     state.postings.clear();
                     state.next_page = None;
                     state.cursor = None;
+                    state.cursor_touched = false;
                     state.selected_ids.clear();
                     state.screener = Screener::new();
                     state.search = SearchState::new();

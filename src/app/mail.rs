@@ -106,6 +106,35 @@ pub fn apply_change(state: &mut State, tx: &mut Tx, change: watch::Change) {
     }
 }
 
+pub fn refresh_anchor(
+    postings: &[Posting],
+    cursor: Option<usize>,
+    cursor_touched: bool,
+    thread_open: bool,
+    has_selection: bool,
+) -> Option<i64> {
+    if thread_open || has_selection {
+        return cursor.and_then(|i| postings.get(i)).map(|p| p.id);
+    }
+    if !cursor_touched || cursor.is_none_or(|i| i == 0) {
+        return None;
+    }
+    cursor.and_then(|i| postings.get(i)).map(|p| p.id)
+}
+
+pub fn arrival_anchor(
+    postings: &[Posting],
+    cursor: Option<usize>,
+    cursor_touched: bool,
+    thread_open: bool,
+    has_selection: bool,
+) -> Option<i64> {
+    if !cursor_touched && !thread_open && !has_selection && cursor.is_none_or(|i| i == 0) {
+        return None;
+    }
+    cursor.and_then(|i| postings.get(i)).map(|p| p.id)
+}
+
 /// Shows a posting the feed carried, if it belongs to the box on screen, and keeps
 /// the reader where they were: the highlighted row stays highlighted even as rows
 /// arrive above it. An `added` event inserts (or updates) the posting; an
@@ -124,12 +153,27 @@ pub fn show_posting(state: &mut State, mailbox: Mailbox, posting: Posting, arriv
         return;
     }
 
-    let anchored = cursor_posting(state);
+    let anchored = if arrived {
+        arrival_anchor(
+            &state.postings,
+            state.cursor,
+            state.cursor_touched,
+            state.thread_open,
+            !state.selected_ids.is_empty(),
+        )
+    } else {
+        cursor_posting(state)
+    };
+    let previous = cursor_posting(state);
     state.cursor = if arrived {
         place_posting(&mut state.postings, posting, anchored)
+            .or_else(|| (!state.postings.is_empty()).then_some(0))
     } else {
         update_posting_in_place(&mut state.postings, posting, anchored)
     };
+    if arrived && !state.thread_open && cursor_posting(state) != previous {
+        preview_cursor(state, false);
+    }
 }
 
 /// Puts a new posting into a box's list — in place when the box already holds it,
@@ -275,6 +319,7 @@ pub fn switch_mailbox(state: &mut State, mailbox: Mailbox) {
     state.postings.clear();
     state.next_page = None;
     state.cursor = None;
+    state.cursor_touched = false;
     state.loading_more = false;
     clear_preview(state);
     load_mail(state, false);
@@ -380,14 +425,20 @@ pub fn load_mail(state: &mut State, reload_preview: bool) {
         }
 
         let result = fetch_initial_box_page(&cli, mailbox);
-        handle.update(move |state, _| {
+        handle.update(move |state, tx| {
             if state.mail_seq != seq || state.mailbox != mailbox {
                 return;
             }
             state.loading_mail = false;
             match result {
                 Ok(fetched) => {
-                    let anchor = cursor_posting(state);
+                    let anchor = refresh_anchor(
+                        &state.postings,
+                        state.cursor,
+                        state.cursor_touched,
+                        state.thread_open,
+                        !state.selected_ids.is_empty(),
+                    );
                     // A successful refresh replaces the snapshot. Keeping old
                     // page boundaries would mix them with a new first page and
                     // could resurrect rows deleted while the app was away.
@@ -399,6 +450,9 @@ pub fn load_mail(state: &mut State, reload_preview: bool) {
                         );
                     }
                     apply_page(state, fetched, reload_preview, anchor);
+                    if anchor.is_none() && !state.thread_open && !state.postings.is_empty() {
+                        tx.scroll_to_instant("posting-scroll", 0.0, 0.0);
+                    }
                 }
                 Err(error) => state.error = Some(error),
             }
@@ -411,7 +465,8 @@ pub fn load_mail(state: &mut State, reload_preview: bool) {
 }
 
 pub fn apply_page(state: &mut State, page: BoxPage, reload_preview: bool, anchor: Option<i64>) {
-    state.cursor = cursor_for_page(&page.postings, anchor, state.cursor);
+    let fallback = if anchor.is_some() { state.cursor } else { None };
+    state.cursor = cursor_for_page(&page.postings, anchor, fallback);
     state.postings = page.postings;
     state.next_page = page.next_page;
     preview_cursor(state, reload_preview);
@@ -528,6 +583,7 @@ pub fn open_cursor_thread(state: &mut State) -> bool {
     if state.screener.open {
         return false;
     }
+    state.cursor_touched = true;
     if let Some(posting) = state.cursor.and_then(|index| state.postings.get(index))
         && posting.is_bundle()
     {
@@ -562,6 +618,7 @@ pub(crate) fn open_thread_at(state: &mut State, tx: &mut Tx, index: usize) {
         posting.sender()
     };
     let posting_id = posting.id;
+    state.cursor_touched = true;
     state.cursor = Some(index);
     tx.blur();
     tx.scroll_into_view_in("posting-scroll", format!("posting-{posting_id}"));
