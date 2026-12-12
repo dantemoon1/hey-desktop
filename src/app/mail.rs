@@ -454,6 +454,9 @@ pub fn finish_load(
     state.loading_mail = false;
     match result {
         Ok(fetched) => {
+            // A fresh page is on screen: the one startup stored is out of date,
+            // even when the fresh one is empty.
+            state.stored_first = None;
             let anchor = refresh_anchor(
                 &state.postings,
                 state.cursor,

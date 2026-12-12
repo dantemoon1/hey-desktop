@@ -9,6 +9,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 #[cfg(unix)]
@@ -91,6 +92,9 @@ pub struct CacheHandle {
     inner: Arc<Mutex<Cache>>,
     /// HEY install + account filter. Mail rows are partitioned by this value.
     scope: Arc<Mutex<String>>,
+    /// While set, mail read from HEY is not written: the account it would be
+    /// filed under has not been confirmed yet.
+    held: Arc<AtomicBool>,
 }
 
 impl CacheHandle {
@@ -135,6 +139,7 @@ impl CacheHandle {
         Self {
             inner: Arc::new(Mutex::new(Cache { connection })),
             scope: Arc::new(Mutex::new("default".to_owned())),
+            held: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -152,7 +157,18 @@ impl CacheHandle {
         Self {
             inner: self.inner.clone(),
             scope: Arc::new(Mutex::new(scope.to_owned())),
+            held: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Stops (or resumes) writing mail through this handle. Reading, settings
+    /// and drafts are unaffected.
+    pub fn hold_mail(&self, held: bool) {
+        self.held.store(held, Ordering::SeqCst);
+    }
+
+    fn held(&self) -> bool {
+        self.held.load(Ordering::SeqCst)
     }
 
     fn scope(&self) -> String {
@@ -172,6 +188,9 @@ impl CacheHandle {
     /// Replaces a mailbox's snapshot with a freshly fetched first page.
     #[cfg(test)]
     pub fn store_page(&self, mailbox: Mailbox, page: &BoxPage) {
+        if self.held() {
+            return;
+        }
         let scope = self.scope();
         if let Ok(mut cache) = self.inner.lock() {
             let _ = write_snapshot(
@@ -186,6 +205,9 @@ impl CacheHandle {
 
     /// Stores a complete in-memory snapshot after a refresh has reconciled it.
     pub fn store_snapshot(&self, mailbox: Mailbox, postings: &[Posting], next_page: Option<&str>) {
+        if self.held() {
+            return;
+        }
         let scope = self.scope();
         if let Ok(mut cache) = self.inner.lock() {
             let _ = write_snapshot(&mut cache, &scope, mailbox, postings, next_page);
@@ -194,6 +216,9 @@ impl CacheHandle {
 
     /// Appends a fetched later page, skipping rows the snapshot already holds.
     pub fn append_page(&self, mailbox: Mailbox, page: &BoxPage) {
+        if self.held() {
+            return;
+        }
         let scope = self.scope();
         if let Ok(mut cache) = self.inner.lock() {
             let _ = append_page(&mut cache, &scope, mailbox, page);
@@ -210,6 +235,9 @@ impl CacheHandle {
     /// the list already holds keeps its position and takes the new body; a new one
     /// goes on top, which is where mail arrives.
     pub fn put_posting(&self, mailbox: Mailbox, posting: &Posting) {
+        if self.held() {
+            return;
+        }
         let scope = self.scope();
         let Ok(cache) = self.inner.lock() else {
             return;
@@ -220,6 +248,9 @@ impl CacheHandle {
     /// Updates a posting only when this mailbox already holds it. Used for
     /// `updated` events, which must never insert an old row at the top.
     pub fn touch_posting(&self, mailbox: Mailbox, posting: &Posting) {
+        if self.held() {
+            return;
+        }
         let scope = self.scope();
         let Ok(cache) = self.inner.lock() else {
             return;
@@ -236,6 +267,9 @@ impl CacheHandle {
 
     /// Drops a posting the feed says left a mailbox.
     pub fn drop_posting(&self, mailbox: Mailbox, posting_id: i64) {
+        if self.held() {
+            return;
+        }
         let scope = self.scope();
         let Ok(cache) = self.inner.lock() else {
             return;
@@ -247,6 +281,9 @@ impl CacheHandle {
     }
 
     pub fn store_thread(&self, topic_id: i64, entries: &[Entry], pictures: &[String]) {
+        if self.held() {
+            return;
+        }
         let scope = self.scope();
         if let Ok(cache) = self.inner.lock() {
             let _ = write_thread(&cache, &scope, topic_id, entries, pictures);
@@ -524,6 +561,15 @@ fn write_live_posting(cache: &Cache, account: &str, mailbox: Mailbox, posting: &
 }
 
 fn read_page(cache: &Cache, account: &str, mailbox: Mailbox) -> Option<BoxPage> {
+    // One read transaction, so the rows and the cursor come from the same
+    // snapshot even while the other process replaces it.
+    let reading = cache.connection.unchecked_transaction().ok()?;
+    let page = read_page_rows(cache, account, mailbox);
+    let _ = reading.finish();
+    page
+}
+
+fn read_page_rows(cache: &Cache, account: &str, mailbox: Mailbox) -> Option<BoxPage> {
     let mut statement = cache
         .connection
         .prepare(
@@ -829,6 +875,25 @@ mod tests {
         pinned.put_posting(Mailbox::Imbox, &posting);
         assert!(cache.page(Mailbox::Imbox).is_none());
         assert_eq!(pinned.page(Mailbox::Imbox).unwrap().postings[0].id, 1);
+    }
+
+    #[test]
+    fn held_mail_is_not_written_and_settings_still_are() {
+        let cache = CacheHandle::in_memory();
+        cache.hold_mail(true);
+        cache.store_page(
+            Mailbox::Imbox,
+            &page(r#"{"postings": [{"id": 1, "topic_id": 11}]}"#),
+        );
+        let posting = page(r#"{"postings": [{"id": 2, "topic_id": 22}]}"#).postings[0].clone();
+        cache.put_posting(Mailbox::Imbox, &posting);
+        cache.set_setting("render_ask", "off");
+        assert!(cache.page(Mailbox::Imbox).is_none());
+        assert_eq!(cache.setting("render_ask").as_deref(), Some("off"));
+
+        cache.hold_mail(false);
+        cache.put_posting(Mailbox::Imbox, &posting);
+        assert_eq!(cache.page(Mailbox::Imbox).unwrap().postings[0].id, 2);
     }
 
     #[test]

@@ -50,6 +50,20 @@ pub fn enabled(cache: Option<&CacheHandle>) -> bool {
     supported() && cache.and_then(|cache| cache.setting(SETTING)).as_deref() != Some("off")
 }
 
+/// Whether the person wants the agent, as the app last heard. Starting one takes
+/// a few seconds on another thread; this is how a switch flipped meanwhile
+/// reaches it.
+static WANTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+pub fn set_wanted(wanted: bool) {
+    WANTED.store(wanted, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(unix)]
+fn wanted() -> bool {
+    WANTED.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 #[cfg(unix)]
 pub use imp::{live, quit, reload, run, subscribe};
 
@@ -76,12 +90,13 @@ mod imp {
     use std::os::unix::process::CommandExt;
     use std::path::PathBuf;
     use std::process::{Command, Stdio};
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant, SystemTime};
 
     use serde_json::{Value, json};
 
+    use super::wanted;
     use crate::cache::{self, CacheHandle};
     use crate::hey::{HeyCli, Mailbox};
     use crate::watch::{self, Change, Watcher};
@@ -90,6 +105,9 @@ mod imp {
     /// How long either side waits for the other's one line. The agent may read
     /// the sign-in again before it answers, which is a CLI run.
     const ANSWER: Duration = Duration::from_secs(5);
+    /// How long the app waits to hear whether the agent is live. Startup is
+    /// holding the screen for this, so it is short.
+    const GLANCE: Duration = Duration::from_millis(250);
     /// How long a feed line may take to leave for an app that stopped reading.
     const DELIVERY: Duration = Duration::from_secs(2);
     /// How long a freshly started agent gets to open its socket.
@@ -119,10 +137,10 @@ mod imp {
 
     // ---- the app's side ----------------------------------------------------
 
-    fn connect() -> Option<UnixStream> {
+    fn connect(patience: Duration) -> Option<UnixStream> {
         let stream = UnixStream::connect(socket_path()?).ok()?;
-        stream.set_read_timeout(Some(ANSWER)).ok()?;
-        stream.set_write_timeout(Some(ANSWER)).ok()?;
+        stream.set_read_timeout(Some(patience)).ok()?;
+        stream.set_write_timeout(Some(patience)).ok()?;
         Some(stream)
     }
 
@@ -147,8 +165,8 @@ mod imp {
         None
     }
 
-    fn ask(hello: &Value) -> Option<Value> {
-        let mut stream = connect()?;
+    fn ask(hello: &Value, patience: Duration) -> Option<Value> {
+        let mut stream = connect(patience)?;
         say(&mut stream, hello)?;
         hear(&mut stream)
     }
@@ -156,7 +174,7 @@ mod imp {
     /// Whether the agent is following `scope` right now, which is what makes the
     /// cache as current as HEY itself.
     pub fn live(scope: &str) -> bool {
-        ask(&json!({ "hello": "status" })).is_some_and(|status| {
+        ask(&json!({ "hello": "status" }), GLANCE).is_some_and(|status| {
             status.get("live").and_then(Value::as_bool) == Some(true)
                 && status.get("scope").and_then(Value::as_str) == Some(scope)
         })
@@ -164,16 +182,16 @@ mod imp {
 
     /// Tells the agent the sign-in changed. Does nothing when no agent is up.
     pub fn reload() {
-        let _ = ask(&json!({ "hello": "reload" }));
+        let _ = ask(&json!({ "hello": "reload" }), ANSWER);
     }
 
     /// Stops the agent, if one is up.
     pub fn quit() {
-        let _ = ask(&json!({ "hello": "quit" }));
+        let _ = ask(&json!({ "hello": "quit" }), ANSWER);
     }
 
     fn try_subscribe(scope: &str) -> Option<UnixStream> {
-        let mut stream = connect()?;
+        let mut stream = connect(ANSWER)?;
         say(
             &mut stream,
             &json!({ "hello": "subscribe", "scope": scope, "exe": exe_path() }),
@@ -214,6 +232,9 @@ mod imp {
             *last = Some(Instant::now());
         }
 
+        if !wanted() {
+            return;
+        }
         match login_item::status() {
             // Switched off in System Settings: that is the user's answer.
             login_item::Status::RequiresApproval => return,
@@ -234,7 +255,12 @@ mod imp {
             }
             login_item::Status::Unavailable => {}
         }
-        if answering(STARTUP) {
+        if answering(STARTUP) || !wanted() {
+            // Switched off while this was starting one: take it back.
+            if !wanted() {
+                let _ = login_item::unregister();
+                quit();
+            }
             return;
         }
         // No login item here, or it did not come up: run one for this session.
@@ -253,7 +279,9 @@ mod imp {
             std::thread::spawn(move || {
                 let _ = child.wait();
             });
-            answering(STARTUP);
+            if answering(STARTUP) && !wanted() {
+                quit();
+            }
         }
     }
 
@@ -278,6 +306,9 @@ mod imp {
         next: u64,
         streams: Vec<(u64, UnixStream)>,
         live: bool,
+        /// The account the feed belongs to, kept here too so that saying so
+        /// never waits behind a sign-in being read.
+        scope: Option<String>,
     }
 
     /// The account being followed. A new sign-in replaces the whole thing.
@@ -329,6 +360,17 @@ mod imp {
         let Some(dir) = cache::data_dir() else {
             return 0;
         };
+        // Switched off in the app: a login item that outlived the switch leaves
+        // quietly, and exiting cleanly keeps launchd from starting it again.
+        let cache = CacheHandle::open();
+        if cache
+            .as_ref()
+            .and_then(|cache| cache.setting(super::SETTING))
+            .as_deref()
+            == Some("off")
+        {
+            return 0;
+        }
         // One agent at a time. The lock is held for the life of the process and
         // lets go by itself however the process ends.
         let Ok(lock) = fs::File::create(dir.join("agent.lock")) else {
@@ -360,7 +402,7 @@ mod imp {
         let agent = Arc::new(Agent {
             started: Instant::now(),
             cli: HeyCli::discover(),
-            cache: CacheHandle::open(),
+            cache,
             stamp: Stamp::take(),
             session: Mutex::new(Session {
                 scope: None,
@@ -370,6 +412,7 @@ mod imp {
                 next: 0,
                 streams: Vec::new(),
                 live: false,
+                scope: None,
             })),
             generation: AtomicU64::new(0),
         });
@@ -477,6 +520,7 @@ mod imp {
             session.scope = None;
             if let Ok(mut listeners) = self.listeners.lock() {
                 listeners.live = false;
+                listeners.scope = None;
                 for (_, stream) in listeners.streams.drain(..) {
                     let _ = stream.shutdown(std::net::Shutdown::Both);
                 }
@@ -486,18 +530,70 @@ mod imp {
         fn begin(self: &Arc<Self>, session: &mut Session, scope: String) {
             let generation = self.generation.load(Ordering::SeqCst);
             let cache = self.cache.as_ref().map(|cache| cache.scoped(&scope));
-            let listeners = self.listeners.clone();
+            // Each run of the watch is checked against the sign-in before any
+            // of its lines count: the CLI may have been pointed at another
+            // account since the last one.
+            let confirmed = Arc::new(AtomicBool::new(false));
+            if let Ok(mut listeners) = self.listeners.lock() {
+                listeners.scope = Some(scope.clone());
+            }
+            let hearing = self.clone();
+            let heard_scope = scope.clone();
+            let heard_confirmed = confirmed.clone();
             let agent = self.clone();
             session.watcher = Some(Watcher::start_tapped(
                 &self.cli,
-                Box::new(move |line| pass_on(&listeners, line)),
+                Box::new(move |line| {
+                    hearing.hear(generation, &heard_scope, &heard_confirmed, line);
+                }),
                 move |change| {
-                    if agent.generation.load(Ordering::SeqCst) == generation {
+                    if agent.generation.load(Ordering::SeqCst) == generation
+                        && confirmed.load(Ordering::SeqCst)
+                    {
                         agent.apply(cache.as_ref(), generation, change);
                     }
                 },
             ));
             session.scope = Some(scope);
+        }
+
+        /// Every line of the feed, before it is acted on: checked against the
+        /// session and the sign-in, then passed on to the apps reading it.
+        fn hear(
+            self: &Arc<Self>,
+            generation: u64,
+            scope: &str,
+            confirmed: &AtomicBool,
+            line: &str,
+        ) {
+            if self.generation.load(Ordering::SeqCst) != generation {
+                return;
+            }
+            let ended = matches!(watch::parse(line), Some(Change::Disconnected));
+            if !ended && !confirmed.load(Ordering::SeqCst) {
+                match self.cli.auth_status() {
+                    Ok(status) if status.authenticated && status.scope() == scope => {
+                        confirmed.store(true, Ordering::SeqCst);
+                    }
+                    // Someone else is signed in, or no one: this watch is not
+                    // the one to follow. The sign-in is read again off this
+                    // thread, which that ends.
+                    Ok(_) => {
+                        let agent = self.clone();
+                        std::thread::spawn(move || {
+                            if let Ok(mut session) = agent.session.lock() {
+                                agent.read_sign_in(&mut session);
+                            }
+                        });
+                        return;
+                    }
+                    Err(_) => return,
+                }
+            }
+            pass_on(&self.listeners, &self.generation, generation, line);
+            if ended {
+                confirmed.store(false, Ordering::SeqCst);
+            }
         }
 
         fn watched(&self) -> bool {
@@ -625,12 +721,11 @@ mod imp {
             };
             match hello.get("hello").and_then(Value::as_str) {
                 Some("status") => {
-                    let scope = self
-                        .session
+                    let (scope, live) = self
+                        .listeners
                         .lock()
-                        .ok()
-                        .and_then(|session| session.scope.clone());
-                    let live = self.listeners.lock().is_ok_and(|listeners| listeners.live);
+                        .map(|listeners| (listeners.scope.clone(), listeners.live))
+                        .unwrap_or((None, false));
                     let _ = say(
                         &mut stream,
                         &json!({ "agent": "status", "scope": scope, "live": live }),
@@ -659,11 +754,16 @@ mod imp {
                     let scope = hello.get("scope").and_then(Value::as_str);
                     let same_build =
                         hello.get("exe").and_then(Value::as_str).map(str::to_owned) == exe_path();
-                    if !same_build || !self.follows(scope) {
+                    let following = if same_build {
+                        self.follows(scope)
+                    } else {
+                        None
+                    };
+                    let Some(generation) = following else {
                         let _ = say(&mut stream, &json!({ "agent": "no" }));
                         return;
-                    }
-                    let Some(id) = self.join(&mut stream) else {
+                    };
+                    let Some(id) = self.join(&mut stream, generation) else {
                         return;
                     };
                     // The app says nothing more; the read ends when it leaves.
@@ -678,22 +778,27 @@ mod imp {
             }
         }
 
-        /// Whether the agent follows `scope`, reading the sign-in again when it
-        /// does not: the app has just signed in or switched account.
-        fn follows(self: &Arc<Self>, scope: Option<&str>) -> bool {
-            let Some(scope) = scope else { return false };
-            let Ok(mut session) = self.session.lock() else {
-                return false;
-            };
+        /// The session that follows `scope`, if the agent does, reading the
+        /// sign-in again when it does not: the app has just signed in or
+        /// switched account.
+        fn follows(self: &Arc<Self>, scope: Option<&str>) -> Option<u64> {
+            let scope = scope?;
+            let mut session = self.session.lock().ok()?;
             if session.scope.as_deref() != Some(scope) {
                 self.read_sign_in(&mut session);
             }
-            session.scope.as_deref() == Some(scope)
+            (session.scope.as_deref() == Some(scope))
+                .then(|| self.generation.load(Ordering::SeqCst))
         }
 
-        /// Adds an app to the feed, telling it first where the feed stands.
-        fn join(&self, stream: &mut UnixStream) -> Option<u64> {
+        /// Adds an app to the feed, telling it first where the feed stands. The
+        /// session is checked again under the listeners' lock: one that ended
+        /// in between has already let its listeners go, and must not gain one.
+        fn join(&self, stream: &mut UnixStream, generation: u64) -> Option<u64> {
             let mut listeners = self.listeners.lock().ok()?;
+            if self.generation.load(Ordering::SeqCst) != generation {
+                return None;
+            }
             say(stream, &json!({ "agent": "ok" }))?;
             let state = if listeners.live {
                 watch::READY
@@ -714,10 +819,17 @@ mod imp {
 
     /// Sends one line of the feed to every app reading it, and keeps note of
     /// whether the feed is live. An app that stopped reading is dropped.
-    fn pass_on(listeners: &Mutex<Listeners>, line: &str) {
+    ///
+    /// `generation` is the session the line came from. It is compared under the
+    /// lock: a session that ends bumps the count before it lets its listeners
+    /// go, so a line still in hand from the old one cannot reach the new one's.
+    fn pass_on(listeners: &Mutex<Listeners>, current: &AtomicU64, generation: u64, line: &str) {
         let Ok(mut listeners) = listeners.lock() else {
             return;
         };
+        if current.load(Ordering::SeqCst) != generation {
+            return;
+        }
         match watch::parse(line) {
             Some(Change::Ready) => listeners.live = true,
             Some(Change::Disconnected) => listeners.live = false,
@@ -746,6 +858,7 @@ mod imp {
                 next: 0,
                 streams: Vec::new(),
                 live: false,
+                scope: None,
             })
         }
 
@@ -755,11 +868,11 @@ mod imp {
             let listeners = listeners();
             listeners.lock().unwrap().streams.push((0, agent_end));
 
-            pass_on(&listeners, watch::READY);
+            pass_on(&listeners, &AtomicU64::new(0), 0, watch::READY);
             assert!(listeners.lock().unwrap().live);
             let posting = r#"{"change":"deleted","box":{"kind":"imbox"},"posting_id":7}"#;
-            pass_on(&listeners, posting);
-            pass_on(&listeners, watch::DISCONNECTED);
+            pass_on(&listeners, &AtomicU64::new(0), 0, posting);
+            pass_on(&listeners, &AtomicU64::new(0), 0, watch::DISCONNECTED);
             assert!(!listeners.lock().unwrap().live);
 
             let mut lines = BufReader::new(app_end).lines();
@@ -775,8 +888,24 @@ mod imp {
             listeners.lock().unwrap().streams.push((0, agent_end));
             drop(app_end);
 
-            pass_on(&listeners, watch::READY);
+            pass_on(&listeners, &AtomicU64::new(0), 0, watch::READY);
             assert!(listeners.lock().unwrap().streams.is_empty());
+        }
+
+        #[test]
+        fn a_line_from_a_session_that_ended_reaches_no_one() {
+            let (agent_end, app_end) = pair();
+            let listeners = listeners();
+            listeners.lock().unwrap().streams.push((0, agent_end));
+
+            // The session moved on from 3 to 4 while the old watch held a line.
+            pass_on(&listeners, &AtomicU64::new(4), 3, watch::READY);
+            assert!(!listeners.lock().unwrap().live);
+            app_end
+                .set_read_timeout(Some(Duration::from_millis(50)))
+                .unwrap();
+            let mut nothing = String::new();
+            assert!(BufReader::new(app_end).read_line(&mut nothing).is_err());
         }
 
         #[test]
