@@ -278,6 +278,39 @@ PLIST
 /usr/libexec/PlistBuddy -c "Set :SUPublicEDKey $SPARKLE_PUBLIC_ED_KEY" "$CONTENTS/Info.plist"
 plutil -lint "$CONTENTS/Info.plist"
 
+# The background agent is the app's own executable run with --agent. The system
+# starts it at login from this property list once the app registers it
+# (SMAppService), and lists it under the app's name in Login Items.
+LAUNCH_AGENTS="$CONTENTS/Library/LaunchAgents"
+mkdir -p "$LAUNCH_AGENTS"
+cat > "$LAUNCH_AGENTS/dev.hey-desktop.agent.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>dev.hey-desktop.agent</string>
+  <key>BundleProgram</key>
+  <string>Contents/MacOS/hey-desktop</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>hey-desktop</string>
+    <string>--agent</string>
+  </array>
+  <key>AssociatedBundleIdentifiers</key>
+  <string>dev.hey-desktop</string>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+</dict>
+</plist>
+PLIST
+plutil -lint "$LAUNCH_AGENTS/dev.hey-desktop.agent.plist"
+
 # Sign the embedded CLI and the app executable explicitly, then the bundle.
 # Developer ID builds use the Hardened Runtime and a secure timestamp;
 # local ad-hoc builds stay self-signed and need neither.

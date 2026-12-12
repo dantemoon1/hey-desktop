@@ -14,6 +14,7 @@ Independent third-party project — not affiliated with or endorsed by 37signals
 
 - **Built for HEY's workflow**: Imbox with **New for you**, **Previously seen**, and quiet Imbox Zero; The Feed, Paper Trail, Reply Later, Set Aside, Bubble Up scheduling, Screener, Bundles, Labels, Collections, Workflows, Clips, and Snippets.
 - **Fast and offline-ready**: a local SQLite cache paints lists and threads immediately, while `hey watch` keeps mail live as it arrives.
+- **Current before it opens**: an optional background agent keeps following HEY while the app is closed, so the Imbox is already up to date at launch and notifications still arrive. It runs as a login item you can switch off in Settings.
 - **Focused reading**: a clean Markdown-first reader by default, with one-keystroke rich HTML rendering in a sanitized, JavaScript-disabled `WKWebView` and per-sender preferences.
 - **Complete daily mail**: full-canvas search with operators and filter chips, Sent Mail, attachment open and Save As, drag-and-drop composer attachments, Cc/Bcc, contact autocomplete, send-as sender selection, unified local and HEY Drafts, multi-account switching, multi-select bulk triage with Undo, and quiet opt-in notifications with a Dock badge.
 - **Keyboard-first**: a searchable command palette and complete keyboard control, with full pointer parity.
@@ -114,6 +115,8 @@ Use `make publish-release-dry` to run the full verification and packaging path w
 - `src/hey.rs` — typed access to the official HEY CLI and its JSON output
 - `src/cache.rs` — local SQLite cache and preferences
 - `src/watch.rs` — live mailbox updates
+- `src/agent.rs` — the background agent (`--agent`) and the socket the app reads its feed from
+- `src/login_item.rs` — login-item registration for the agent
 - `src/reading.rs` — message cleanup and safe plain-text rendering
 - `src/rich.rs` — isolated native webview integration for optional rich rendering
 - `src/images.rs` — HEY-proxy image fetching and retention

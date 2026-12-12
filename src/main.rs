@@ -1,11 +1,15 @@
 #![deny(unsafe_code)]
 
+mod agent;
 mod app;
 mod brand;
 mod cache;
 mod commands;
 mod hey;
 mod images;
+// The login item is registered through ServiceManagement's Objective-C API.
+#[allow(unsafe_code)]
+mod login_item;
 mod notify;
 mod reading;
 // The webview attaches to the native window, so its FFI lives in one module.
@@ -33,6 +37,11 @@ fn setup(state: &mut State, waker: rune::Waker) {
 }
 
 fn main() {
+    // The same binary is the background agent: no window, no app, just the feed.
+    if agent::requested() {
+        std::process::exit(agent::run());
+    }
+
     let app = rune::App::new(rune::AppSpec::<State> {
         fonts: rune_theme_opencode::FONTS,
         families: rune_theme_opencode::FAMILIES,

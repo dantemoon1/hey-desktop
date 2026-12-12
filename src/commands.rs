@@ -47,6 +47,7 @@ pub enum Action {
     ToggleReadOnPreview,
     ToggleNotifications,
     ToggleDockBadge,
+    ToggleBackground,
     CheckForUpdates,
 }
 
@@ -205,6 +206,12 @@ pub fn all() -> Vec<Command> {
             Context::Global,
         ),
         command(
+            Action::ToggleBackground,
+            "Toggle Run in Background",
+            "",
+            Context::Global,
+        ),
+        command(
             Action::CheckForUpdates,
             "Check for Updates…",
             "",
@@ -333,9 +340,9 @@ mod tests {
                 .all(|command| command.context != Context::Mail)
         );
 
-        assert_eq!(mail.len(), 43);
-        assert_eq!(screener.len(), 23);
-        assert_eq!(global.len(), 18);
+        assert_eq!(mail.len(), 44);
+        assert_eq!(screener.len(), 24);
+        assert_eq!(global.len(), 19);
         assert_eq!(filter("   ", Context::Mail), mail);
     }
 
@@ -409,6 +416,7 @@ mod tests {
             Action::ToggleReadOnPreview,
             Action::ToggleNotifications,
             Action::ToggleDockBadge,
+            Action::ToggleBackground,
             Action::CheckForUpdates,
         ];
         expected.extend(Mailbox::ALL.into_iter().map(Action::SwitchMailbox));
@@ -420,6 +428,6 @@ mod tests {
             assert!(actions.contains(action), "missing command for {action:?}");
         }
         assert_eq!(actions.len(), expected.len());
-        assert_eq!(actions.len(), 48);
+        assert_eq!(actions.len(), 49);
     }
 }

@@ -94,6 +94,33 @@ pub fn init(
     rune_notify::permission(on_perm);
 }
 
+/// Notifications from a process with no window: there is nothing to click
+/// through to here, so a click opens the app, which hears it itself.
+pub fn init_headless() {
+    if rune_notify::available() {
+        let _ = rune_notify::register(&rune_notify::Identity::new(
+            "dev.hey-desktop",
+            "HEY Desktop",
+        ));
+    }
+}
+
+/// Whether macOS already lets the app post, asked without prompting. Waits
+/// briefly for the answer, so it is for a worker thread, not the UI.
+pub fn allowed() -> bool {
+    if !rune_notify::available() {
+        return false;
+    }
+    let (answer, heard) = std::sync::mpsc::channel();
+    rune_notify::permission(move |permission| {
+        let _ = answer.send(permission);
+    });
+    matches!(
+        heard.recv_timeout(std::time::Duration::from_secs(2)),
+        Ok(rune_notify::Permission::Allowed | rune_notify::Permission::Provisional)
+    )
+}
+
 pub fn request_permission(on_perm: impl FnOnce(rune_notify::Permission) + Send + 'static) {
     if rune_notify::available() {
         rune_notify::request_permission(on_perm);

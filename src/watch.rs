@@ -127,22 +127,80 @@ fn mailbox_of(value: &Value) -> Option<Mailbox> {
         })
 }
 
+/// What the watch says when its own connection ends, in the feed's words, so the
+/// supervisor's news travels the same road as the CLI's.
+pub const DISCONNECTED: &str = r#"{"change":"disconnected"}"#;
+pub const READY: &str = r#"{"change":"ready"}"#;
+
+/// Where the lines of one run come from: the CLI run as a child, or the background
+/// agent, which runs that child itself and passes its lines on.
+enum Source {
+    Child(Child),
+    #[cfg(unix)]
+    Agent(std::os::unix::net::UnixStream),
+}
+
+impl Source {
+    fn close(self) {
+        match self {
+            Self::Child(mut child) => {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            #[cfg(unix)]
+            Self::Agent(stream) => {
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+            }
+        }
+    }
+}
+
+/// Every line of the feed as it was written, before it is read.
+pub type Tap = Box<dyn Fn(&str) + Send>;
+
 /// The running watch. Dropping it stops the child, so quitting the app does not leave
 /// a `hey watch` behind.
 pub struct Watcher {
     stop: Arc<AtomicBool>,
-    child: Arc<Mutex<Option<Child>>>,
+    source: Arc<Mutex<Option<Source>>>,
 }
 
 impl Watcher {
     /// Starts following the mailboxes, handing every change to `deliver` on the
     /// watch's own thread.
     pub fn start(cli: &HeyCli, deliver: impl Fn(Change) + Send + 'static) -> Self {
+        Self::run(cli, None, None, deliver)
+    }
+
+    /// Follows the mailboxes through the background agent while it answers for
+    /// `scope`, and through the CLI directly whenever it does not.
+    pub fn start_through_agent(
+        cli: &HeyCli,
+        scope: String,
+        deliver: impl Fn(Change) + Send + 'static,
+    ) -> Self {
+        Self::run(cli, Some(scope), None, deliver)
+    }
+
+    /// Follows the mailboxes and shows `tap` every line first, which is how the
+    /// agent passes the feed on to the app.
+    pub fn start_tapped(cli: &HeyCli, tap: Tap, deliver: impl Fn(Change) + Send + 'static) -> Self {
+        Self::run(cli, None, Some(tap), deliver)
+    }
+
+    fn run(
+        cli: &HeyCli,
+        agent_scope: Option<String>,
+        tap: Option<Tap>,
+        deliver: impl Fn(Change) + Send + 'static,
+    ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
-        let child = Arc::new(Mutex::new(None));
+        let source = Arc::new(Mutex::new(None));
         let thread_stop = stop.clone();
-        let thread_child = child.clone();
+        let thread_source = source.clone();
         let cli = cli.clone();
+        #[cfg(not(unix))]
+        let _ = &agent_scope;
 
         thread::spawn(move || {
             let mut wait = BACKOFF;
@@ -150,52 +208,73 @@ impl Watcher {
             // run's last event (or its start), so a crash or the 20-minute
             // timeout cannot leave a gap.
             let mut since: Option<DateTime<Utc>> = None;
+            let hear = |line: &str, since: &mut Option<DateTime<Utc>>| {
+                if let Some(tap) = &tap {
+                    tap(line);
+                }
+                if let Some(at) = event_time(line) {
+                    let at = at.min(Utc::now());
+                    *since = Some(match *since {
+                        Some(current) => current.max(at),
+                        None => at,
+                    });
+                }
+                if let Some(change) = parse(line) {
+                    deliver(change);
+                }
+            };
             while !thread_stop.load(Ordering::SeqCst) {
                 let started = std::time::Instant::now();
                 let run_started = Utc::now();
                 let replay = since.as_ref().map(|since| since.to_rfc3339());
-                match cli.watch(EVENTS, TIMEOUT, replay.as_deref()) {
-                    Ok(mut watching) => {
-                        let stdout = watching.stdout.take();
-                        if let Ok(mut slot) = thread_child.lock() {
-                            *slot = Some(watching);
-                        }
-                        if let Some(stdout) = stdout {
-                            for line in BufReader::new(stdout).lines() {
-                                if thread_stop.load(Ordering::SeqCst) {
-                                    break;
-                                }
-                                let Ok(line) = line else { break };
-                                if let Some(at) = event_time(&line) {
-                                    let at = at.min(Utc::now());
-                                    since = Some(match since {
-                                        Some(current) => current.max(at),
-                                        None => at,
-                                    });
-                                }
-                                if let Some(change) = parse(&line) {
-                                    deliver(change);
-                                }
-                            }
-                        }
-                        // The stream ended: the CLI exited or its connection died.
-                        if let Ok(mut slot) = thread_child.lock()
-                            && let Some(mut child) = slot.take()
-                        {
-                            let _ = child.kill();
-                            let _ = child.wait();
-                        }
-                        // Say so, rather than leaving the app looking current while
-                        // it is not.
-                        if !thread_stop.load(Ordering::SeqCst) {
-                            deliver(Change::Disconnected);
-                        }
+
+                let mut lines: Option<Box<dyn BufRead>> = None;
+                let mut opened: Option<Source> = None;
+                #[cfg(unix)]
+                if let Some(scope) = &agent_scope
+                    && let Some(stream) = crate::agent::subscribe(scope)
+                    && let Ok(reader) = stream.try_clone()
+                {
+                    lines = Some(Box::new(BufReader::new(reader)));
+                    opened = Some(Source::Agent(stream));
+                }
+                if lines.is_none()
+                    && let Ok(mut watching) = cli.watch(EVENTS, TIMEOUT, replay.as_deref())
+                {
+                    if let Some(stdout) = watching.stdout.take() {
+                        lines = Some(Box::new(BufReader::new(stdout)));
                     }
-                    Err(_) => {
-                        if !thread_stop.load(Ordering::SeqCst) {
-                            deliver(Change::Disconnected);
+                    opened = Some(Source::Child(watching));
+                }
+                if let Ok(mut slot) = thread_source.lock() {
+                    *slot = opened;
+                }
+                // Stopped while the source was opening: nothing was there for the
+                // drop to close, so close it here rather than read it forever.
+                if thread_stop.load(Ordering::SeqCst) {
+                    lines = None;
+                }
+
+                if let Some(lines) = lines {
+                    for line in lines.lines() {
+                        if thread_stop.load(Ordering::SeqCst) {
+                            break;
                         }
+                        let Ok(line) = line else { break };
+                        hear(&line, &mut since);
                     }
+                }
+                // The stream ended: the CLI exited, the agent went away, or the
+                // connection died.
+                if let Ok(mut slot) = thread_source.lock()
+                    && let Some(source) = slot.take()
+                {
+                    source.close();
+                }
+                // Say so, rather than leaving the app looking current while it is
+                // not.
+                if !thread_stop.load(Ordering::SeqCst) {
+                    hear(DISCONNECTED, &mut since);
                 }
                 if since.is_none_or(|since| since < run_started) {
                     since = Some(run_started);
@@ -217,18 +296,17 @@ impl Watcher {
             }
         });
 
-        Self { stop, child }
+        Self { stop, source }
     }
 }
 
 impl Drop for Watcher {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
-        if let Ok(mut slot) = self.child.lock()
-            && let Some(mut child) = slot.take()
+        if let Ok(mut slot) = self.source.lock()
+            && let Some(source) = slot.take()
         {
-            let _ = child.kill();
-            let _ = child.wait();
+            source.close();
         }
     }
 }
@@ -313,6 +391,12 @@ mod tests {
             Some(Change::Resync(Some(Mailbox::Imbox)))
         );
         assert_eq!(parse(r#"{"change":"resync"}"#), Some(Change::Resync(None)));
+    }
+
+    #[test]
+    fn the_supervisors_own_words_read_like_the_feeds() {
+        assert_eq!(parse(super::READY), Some(Change::Ready));
+        assert_eq!(parse(super::DISCONNECTED), Some(Change::Disconnected));
     }
 
     #[test]

@@ -9,12 +9,13 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, TransactionBehavior, params};
 
 use crate::hey::{BoxPage, Entry, Mailbox, Posting};
 
@@ -65,6 +66,9 @@ CREATE TABLE IF NOT EXISTS drafts (
 /// are dropped; settings and per-sender choices survive.
 const SCHEMA_VERSION: i64 = 7;
 
+/// How long a write waits for the other process to finish its own.
+const BUSY_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
 /// Threads nobody has opened for this long are dropped on startup.
 const THREAD_DAYS: &str = "-30 days";
 
@@ -88,6 +92,9 @@ pub struct CacheHandle {
     inner: Arc<Mutex<Cache>>,
     /// HEY install + account filter. Mail rows are partitioned by this value.
     scope: Arc<Mutex<String>>,
+    /// While set, mail read from HEY is not written: the account it would be
+    /// filed under has not been confirmed yet.
+    held: Arc<AtomicBool>,
 }
 
 impl CacheHandle {
@@ -109,6 +116,11 @@ impl CacheHandle {
     }
 
     fn prepare(connection: Connection) -> Self {
+        // The app and its background agent both write here. Write-ahead logging
+        // lets one read while the other writes, and a writer that finds the file
+        // busy waits its turn instead of silently losing the row.
+        let _ = connection.pragma_update(None, "journal_mode", "WAL");
+        let _ = connection.busy_timeout(BUSY_WAIT);
         let version: i64 = connection
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap_or(0);
@@ -127,6 +139,7 @@ impl CacheHandle {
         Self {
             inner: Arc::new(Mutex::new(Cache { connection })),
             scope: Arc::new(Mutex::new("default".to_owned())),
+            held: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -135,6 +148,27 @@ impl CacheHandle {
         if let Ok(mut current) = self.scope.lock() {
             *current = scope.to_owned();
         }
+    }
+
+    /// A handle on the same database pinned to `scope`, whatever the original
+    /// handle is later pointed at. Work started for one account keeps writing to
+    /// that account's rows after the session moves on.
+    pub fn scoped(&self, scope: &str) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            scope: Arc::new(Mutex::new(scope.to_owned())),
+            held: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Stops (or resumes) writing mail through this handle. Reading, settings
+    /// and drafts are unaffected.
+    pub fn hold_mail(&self, held: bool) {
+        self.held.store(held, Ordering::SeqCst);
+    }
+
+    fn held(&self) -> bool {
+        self.held.load(Ordering::SeqCst)
     }
 
     fn scope(&self) -> String {
@@ -154,6 +188,9 @@ impl CacheHandle {
     /// Replaces a mailbox's snapshot with a freshly fetched first page.
     #[cfg(test)]
     pub fn store_page(&self, mailbox: Mailbox, page: &BoxPage) {
+        if self.held() {
+            return;
+        }
         let scope = self.scope();
         if let Ok(mut cache) = self.inner.lock() {
             let _ = write_snapshot(
@@ -168,6 +205,9 @@ impl CacheHandle {
 
     /// Stores a complete in-memory snapshot after a refresh has reconciled it.
     pub fn store_snapshot(&self, mailbox: Mailbox, postings: &[Posting], next_page: Option<&str>) {
+        if self.held() {
+            return;
+        }
         let scope = self.scope();
         if let Ok(mut cache) = self.inner.lock() {
             let _ = write_snapshot(&mut cache, &scope, mailbox, postings, next_page);
@@ -176,6 +216,9 @@ impl CacheHandle {
 
     /// Appends a fetched later page, skipping rows the snapshot already holds.
     pub fn append_page(&self, mailbox: Mailbox, page: &BoxPage) {
+        if self.held() {
+            return;
+        }
         let scope = self.scope();
         if let Ok(mut cache) = self.inner.lock() {
             let _ = append_page(&mut cache, &scope, mailbox, page);
@@ -192,6 +235,9 @@ impl CacheHandle {
     /// the list already holds keeps its position and takes the new body; a new one
     /// goes on top, which is where mail arrives.
     pub fn put_posting(&self, mailbox: Mailbox, posting: &Posting) {
+        if self.held() {
+            return;
+        }
         let scope = self.scope();
         let Ok(cache) = self.inner.lock() else {
             return;
@@ -202,6 +248,9 @@ impl CacheHandle {
     /// Updates a posting only when this mailbox already holds it. Used for
     /// `updated` events, which must never insert an old row at the top.
     pub fn touch_posting(&self, mailbox: Mailbox, posting: &Posting) {
+        if self.held() {
+            return;
+        }
         let scope = self.scope();
         let Ok(cache) = self.inner.lock() else {
             return;
@@ -218,6 +267,9 @@ impl CacheHandle {
 
     /// Drops a posting the feed says left a mailbox.
     pub fn drop_posting(&self, mailbox: Mailbox, posting_id: i64) {
+        if self.held() {
+            return;
+        }
         let scope = self.scope();
         let Ok(cache) = self.inner.lock() else {
             return;
@@ -229,6 +281,9 @@ impl CacheHandle {
     }
 
     pub fn store_thread(&self, topic_id: i64, entries: &[Entry], pictures: &[String]) {
+        if self.held() {
+            return;
+        }
         let scope = self.scope();
         if let Ok(cache) = self.inner.lock() {
             let _ = write_thread(&cache, &scope, topic_id, entries, pictures);
@@ -404,7 +459,9 @@ fn write_snapshot(
     postings: &[Posting],
     next_page: Option<&str>,
 ) -> rusqlite::Result<()> {
-    let transaction = cache.connection.transaction()?;
+    let transaction = cache
+        .connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)?;
     transaction.execute(
         "DELETE FROM postings WHERE account = ?1 AND mailbox = ?2",
         params![account, mailbox.cli_name()],
@@ -441,7 +498,11 @@ fn append_page(
     mailbox: Mailbox,
     page: &BoxPage,
 ) -> rusqlite::Result<()> {
-    let transaction = cache.connection.transaction()?;
+    // Taking the write lock up front: a transaction that reads first and writes
+    // later fails outright when the other process wrote in between.
+    let transaction = cache
+        .connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)?;
     let mut position: i64 = transaction.query_row(
         "SELECT COALESCE(MAX(position), -1) + 1 FROM postings
          WHERE account = ?1 AND mailbox = ?2",
@@ -500,6 +561,15 @@ fn write_live_posting(cache: &Cache, account: &str, mailbox: Mailbox, posting: &
 }
 
 fn read_page(cache: &Cache, account: &str, mailbox: Mailbox) -> Option<BoxPage> {
+    // One read transaction, so the rows and the cursor come from the same
+    // snapshot even while the other process replaces it.
+    let reading = cache.connection.unchecked_transaction().ok()?;
+    let page = read_page_rows(cache, account, mailbox);
+    let _ = reading.finish();
+    page
+}
+
+fn read_page_rows(cache: &Cache, account: &str, mailbox: Mailbox) -> Option<BoxPage> {
     let mut statement = cache
         .connection
         .prepare(
@@ -596,6 +666,19 @@ fn open_private_database(path: &Path) -> Option<Connection> {
     #[cfg(unix)]
     let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
     Connection::open(path).ok()
+}
+
+/// The private directory the cache lives in, where the background agent also
+/// keeps its socket and lock.
+pub fn data_dir() -> Option<PathBuf> {
+    let custom_path = std::env::var_os("HEY_DESKTOP_CACHE").is_some();
+    let dir = cache_path()?.parent()?.to_path_buf();
+    if custom_path {
+        fs::create_dir_all(&dir).ok()?;
+    } else {
+        create_private_dir(&dir)?;
+    }
+    Some(dir)
 }
 
 /// `HEY_DESKTOP_CACHE` overrides the file, for tests and for a throwaway cache.
@@ -779,6 +862,73 @@ mod tests {
 
         cache.set_scope("install-a:all");
         assert_eq!(cache.page(Mailbox::Imbox).unwrap().postings[0].id, 1);
+    }
+
+    #[test]
+    fn a_pinned_handle_keeps_its_account_when_the_session_moves_on() {
+        let cache = CacheHandle::in_memory();
+        cache.set_scope("install-a:all");
+        let pinned = cache.scoped("install-a:all");
+        cache.set_scope("install-b:all");
+
+        let posting = page(r#"{"postings": [{"id": 1, "topic_id": 11}]}"#).postings[0].clone();
+        pinned.put_posting(Mailbox::Imbox, &posting);
+        assert!(cache.page(Mailbox::Imbox).is_none());
+        assert_eq!(pinned.page(Mailbox::Imbox).unwrap().postings[0].id, 1);
+    }
+
+    #[test]
+    fn held_mail_is_not_written_and_settings_still_are() {
+        let cache = CacheHandle::in_memory();
+        cache.hold_mail(true);
+        cache.store_page(
+            Mailbox::Imbox,
+            &page(r#"{"postings": [{"id": 1, "topic_id": 11}]}"#),
+        );
+        let posting = page(r#"{"postings": [{"id": 2, "topic_id": 22}]}"#).postings[0].clone();
+        cache.put_posting(Mailbox::Imbox, &posting);
+        cache.set_setting("render_ask", "off");
+        assert!(cache.page(Mailbox::Imbox).is_none());
+        assert_eq!(cache.setting("render_ask").as_deref(), Some("off"));
+
+        cache.hold_mail(false);
+        cache.put_posting(Mailbox::Imbox, &posting);
+        assert_eq!(cache.page(Mailbox::Imbox).unwrap().postings[0].id, 2);
+    }
+
+    #[test]
+    fn the_app_and_the_agent_write_the_same_file() {
+        let dir = std::env::temp_dir().join(format!("hey-cache-shared-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cache.db");
+        let app = CacheHandle::prepare(open_private_database(&path).unwrap());
+        let agent = CacheHandle::prepare(open_private_database(&path).unwrap());
+
+        app.store_page(
+            Mailbox::Imbox,
+            &page(r#"{"postings": [{"id": 1, "topic_id": 11}], "next_page": "p2"}"#),
+        );
+        // Mail the agent heard arrive goes on top of the list the app stored.
+        let arrived = page(r#"{"postings": [{"id": 2, "topic_id": 22}]}"#).postings[0].clone();
+        agent.put_posting(Mailbox::Imbox, &arrived);
+        app.append_page(
+            Mailbox::Imbox,
+            &page(r#"{"postings": [{"id": 3, "topic_id": 33}]}"#),
+        );
+
+        let ids = |cache: &CacheHandle| -> Vec<i64> {
+            cache
+                .page(Mailbox::Imbox)
+                .unwrap()
+                .postings
+                .iter()
+                .map(|posting| posting.id)
+                .collect()
+        };
+        assert_eq!(ids(&app), [2, 1, 3]);
+        assert_eq!(ids(&agent), [2, 1, 3]);
+        drop((app, agent));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

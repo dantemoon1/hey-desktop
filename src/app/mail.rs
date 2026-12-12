@@ -17,13 +17,21 @@ pub fn start_watch(state: &mut State) {
     state.live_connected = true;
     let account_seq = state.account_seq;
     let handle = state.handle.clone();
-    state.watcher = Some(watch::Watcher::start(&state.cli, move |change| {
+    let deliver = move |change| {
         handle.update(move |state, tx| {
             if state.account_seq == account_seq {
                 apply_change(state, tx, change);
             }
         });
-    }));
+    };
+    // The background agent already follows HEY; the app reads its feed rather
+    // than opening a second one, and follows HEY itself when there is no agent.
+    state.watcher = Some(match &state.scope {
+        Some(scope) if agent::enabled(state.cache.as_ref()) => {
+            watch::Watcher::start_through_agent(&state.cli, scope.clone(), deliver)
+        }
+        _ => watch::Watcher::start(&state.cli, deliver),
+    });
 }
 
 /// Puts one change from the feed where it belongs: the list when it is the box on
@@ -429,39 +437,50 @@ pub fn load_mail(state: &mut State, reload_preview: bool) {
             if state.mail_seq != seq || state.mailbox != mailbox {
                 return;
             }
-            state.loading_mail = false;
-            match result {
-                Ok(fetched) => {
-                    let anchor = refresh_anchor(
-                        &state.postings,
-                        state.cursor,
-                        state.cursor_touched,
-                        state.thread_open,
-                        !state.selected_ids.is_empty(),
-                    );
-                    // A successful refresh replaces the snapshot. Keeping old
-                    // page boundaries would mix them with a new first page and
-                    // could resurrect rows deleted while the app was away.
-                    if let Some(cache) = &state.cache {
-                        cache.store_snapshot(
-                            mailbox,
-                            &fetched.postings,
-                            fetched.next_page.as_deref(),
-                        );
-                    }
-                    apply_page(state, fetched, reload_preview, anchor);
-                    if anchor.is_none() && !state.thread_open && !state.postings.is_empty() {
-                        tx.scroll_to_instant("posting-scroll", 0.0, 0.0);
-                    }
-                }
-                Err(error) => state.error = Some(error),
-            }
-            if state.opening_mail {
-                state.opening_mail = false;
-                state.screen = Screen::Mail;
-            }
+            finish_load(state, tx, mailbox, result, reload_preview);
         });
     });
+}
+
+/// Puts a freshly fetched first page on screen and into the cache, or says why
+/// there is none.
+pub fn finish_load(
+    state: &mut State,
+    tx: &mut Tx,
+    mailbox: Mailbox,
+    result: Result<BoxPage, String>,
+    reload_preview: bool,
+) {
+    state.loading_mail = false;
+    match result {
+        Ok(fetched) => {
+            // A fresh page is on screen: the one startup stored is out of date,
+            // even when the fresh one is empty.
+            state.stored_first = None;
+            let anchor = refresh_anchor(
+                &state.postings,
+                state.cursor,
+                state.cursor_touched,
+                state.thread_open,
+                !state.selected_ids.is_empty(),
+            );
+            // A successful refresh replaces the snapshot. Keeping old page
+            // boundaries would mix them with a new first page and could
+            // resurrect rows deleted while the app was away.
+            if let Some(cache) = &state.cache {
+                cache.store_snapshot(mailbox, &fetched.postings, fetched.next_page.as_deref());
+            }
+            apply_page(state, fetched, reload_preview, anchor);
+            if anchor.is_none() && !state.thread_open && !state.postings.is_empty() {
+                tx.scroll_to_instant("posting-scroll", 0.0, 0.0);
+            }
+        }
+        Err(error) => state.error = Some(error),
+    }
+    if state.opening_mail {
+        state.opening_mail = false;
+        state.screen = Screen::Mail;
+    }
 }
 
 pub fn apply_page(state: &mut State, page: BoxPage, reload_preview: bool, anchor: Option<i64>) {
