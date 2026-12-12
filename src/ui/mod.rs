@@ -33,9 +33,10 @@ use crate::{
     set_library_tab, set_screener_cursor, set_screener_tab, set_search_attachment, set_search_box,
     set_search_date, sign_out, start_login, submit_bubble_pop, submit_bubble_schedule, submit_clip,
     submit_label_add, submit_label_create, submit_label_remove_all, submit_library_create,
-    switch_account, switch_mailbox, toggle_auto_check_updates, toggle_dock_badge,
-    toggle_library_creating, toggle_notify_imbox, toggle_palette, toggle_read_on_preview,
-    toggle_render_ask_setting, toggle_select_row, toggle_settings, toggle_trimmed,
+    switch_account, switch_mailbox, toggle_auto_check_updates, toggle_background_agent,
+    toggle_dock_badge, toggle_library_creating, toggle_notify_imbox, toggle_palette,
+    toggle_read_on_preview, toggle_render_ask_setting, toggle_select_row, toggle_settings,
+    toggle_trimmed,
 };
 
 mod compose;

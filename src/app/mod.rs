@@ -24,7 +24,9 @@ pub use crate::hey::{
     Label, MailAccount, Mailbox, Posting, SearchResult, SenderAccount, ServerDraft, Snippet,
     Workflow, parse_search_query,
 };
-pub(crate) use crate::{commands, images, notify, reading, rich, updater, watch};
+pub(crate) use crate::{
+    agent, commands, images, login_item, notify, reading, rich, updater, watch,
+};
 pub use rune::{App, AppHandle, AppSpec, Key, KeyEvent, Mods, Spring, TextEdit, Tx, Waker};
 
 /// How long the cursor rests on a posting before its thread is fetched, so
@@ -32,6 +34,18 @@ pub use rune::{App, AppHandle, AppSpec, Key, KeyEvent, Mods, Spring, TextEdit, T
 pub const PREVIEW_DELAY: Duration = Duration::from_millis(120);
 /// How long a thread stays on screen before its posting counts as read.
 pub const READ_DELAY: Duration = Duration::from_millis(900);
+
+/// How long startup keeps the splash up for a fresh Imbox before it shows the
+/// stored one instead. A fetch usually lands inside this, so the list appears
+/// once, already current, rather than appearing and then changing.
+pub const RESUME_HOLD: Duration = Duration::from_millis(400);
+
+/// The last session, picked up before `hey auth status` has answered: the account
+/// it belonged to, and the fresh Imbox if that arrived before the answer did.
+pub(crate) struct Resume {
+    pub scope: String,
+    pub page: Option<Result<BoxPage, String>>,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Screen {
@@ -517,6 +531,15 @@ pub struct State {
     pub startup_auth_failed: bool,
     /// The Screener poll is started once per process.
     screener_poll_started: bool,
+    /// The signed-in HEY identity and account filter, as the cache partitions by.
+    pub(crate) scope: Option<String>,
+    /// Startup's head start, until the sign-in check confirms or refuses it.
+    pub(crate) resume: Option<Resume>,
+    /// Whether mail keeps arriving while the app is closed, whether this build
+    /// can do that at all, and whether System Settings has switched it off.
+    pub background_agent: bool,
+    pub background_supported: bool,
+    pub background_blocked: bool,
 }
 
 impl State {
@@ -535,6 +558,11 @@ impl State {
         let dock_badge = cache
             .as_ref()
             .and_then(|cache| cache.setting("dock_badge"))
+            .as_deref()
+            != Some("off");
+        let background_agent = cache
+            .as_ref()
+            .and_then(|cache| cache.setting(agent::SETTING))
             .as_deref()
             != Some("off");
         Self {
@@ -658,6 +686,11 @@ impl State {
             opening_mail: false,
             startup_auth_failed: false,
             screener_poll_started: false,
+            scope: None,
+            resume: None,
+            background_agent,
+            background_supported: agent::supported(),
+            background_blocked: false,
         }
     }
 }
@@ -705,11 +738,14 @@ impl State {
 }
 
 pub fn startup(handle: AppHandle<State>, cli: HeyCli, window: rune::WindowHandle) {
-    handle.update(|state, _| {
+    handle.update(move |state, _| {
         if let Some(updater) = updater::Updater::start() {
             state.auto_check_updates = updater.automatically_checks();
             state.updater = Some(updater);
         }
+        state.window = Some(window);
+        resume(state);
+        refresh_background_status(state);
     });
     let click_handle = handle.clone();
     notify::init(
@@ -723,7 +759,155 @@ pub fn startup(handle: AppHandle<State>, cli: HeyCli, window: rune::WindowHandle
             }
         },
     );
-    check_auth_status(handle, cli, Some(window));
+    check_auth_status(handle, cli, None);
+}
+
+/// Picks the last session up where it stopped, before the sign-in check has
+/// answered: the stored Imbox is read, a fresh one is asked for, and whichever is
+/// right to show first goes on screen. With the background agent following HEY the
+/// stored list is already current and shows at once; without it the splash waits
+/// [`RESUME_HOLD`] for the fresh one. The sign-in check, running alongside, then
+/// confirms the session or takes it back.
+pub fn resume(state: &mut State) {
+    let Some(cache) = state.cache.clone() else {
+        return;
+    };
+    let Some(scope) = cache.setting(LAST_SCOPE).filter(|scope| !scope.is_empty()) else {
+        return;
+    };
+    cache.set_scope(&scope);
+    let Some(stored) = cache.page(Mailbox::Imbox) else {
+        return;
+    };
+    state.scope = Some(scope.clone());
+    state.account_label = cache
+        .setting(LAST_ACCOUNT)
+        .filter(|label| !label.is_empty());
+    state.resume = Some(Resume {
+        scope: scope.clone(),
+        page: None,
+    });
+    state.mailbox = Mailbox::Imbox;
+    state.mail_seq = state.mail_seq.wrapping_add(1);
+    let seq = state.mail_seq;
+    state.loading_mail = true;
+    state.opening_mail = true;
+    // As when the watch starts: assumed live until it says otherwise, so the
+    // list does not open under a "Reconnecting" that was never true.
+    state.live_connected = true;
+
+    let cli = state.cli.clone();
+    let handle = state.handle.clone();
+    std::thread::spawn(move || {
+        let result = fetch_initial_box_page(&cli, Mailbox::Imbox);
+        handle.update(move |state, tx| {
+            if state.mail_seq != seq || state.mailbox != Mailbox::Imbox {
+                return;
+            }
+            match &mut state.resume {
+                // Not confirmed yet: this page may belong to another account.
+                Some(resume) => resume.page = Some(result),
+                None => finish_load(state, tx, Mailbox::Imbox, result, false),
+            }
+        });
+    });
+
+    let handle = state.handle.clone();
+    std::thread::spawn(move || {
+        if !agent::live(&scope) {
+            std::thread::sleep(RESUME_HOLD);
+        }
+        handle.update(move |state, _| {
+            if state.mail_seq != seq
+                || state.mailbox != Mailbox::Imbox
+                || !state.postings.is_empty()
+            {
+                return;
+            }
+            apply_page(state, stored, false, None);
+            if state.opening_mail {
+                state.opening_mail = false;
+                state.screen = Screen::Mail;
+            }
+        });
+    });
+}
+
+const LAST_SCOPE: &str = "last_scope";
+const LAST_ACCOUNT: &str = "last_account";
+
+/// Points the cache at the signed-in account and remembers it for the next
+/// launch, which is what lets [`resume`] start before the sign-in check answers.
+pub fn remember_session(state: &mut State, scope: &str, label: Option<&str>) {
+    state.scope = Some(scope.to_owned());
+    if let Some(cache) = &state.cache {
+        cache.set_scope(scope);
+        cache.set_setting(LAST_SCOPE, scope);
+        cache.set_setting(LAST_ACCOUNT, label.unwrap_or(""));
+    }
+}
+
+/// Forgets the remembered session, so the next launch waits for a sign-in.
+pub fn forget_session(state: &mut State) {
+    state.scope = None;
+    state.resume = None;
+    if let Some(cache) = &state.cache {
+        cache.set_setting(LAST_SCOPE, "");
+        cache.set_setting(LAST_ACCOUNT, "");
+    }
+}
+
+/// Takes back whatever [`resume`] put on screen or has in flight.
+fn abandon_resume(state: &mut State) {
+    state.resume = None;
+    state.mail_seq = state.mail_seq.wrapping_add(1);
+    state.loading_mail = false;
+    state.postings.clear();
+    state.next_page = None;
+    state.cursor = None;
+    state.cursor_touched = false;
+    clear_preview(state);
+}
+
+/// Asks the system whether the background agent was switched off there.
+pub fn refresh_background_status(state: &mut State) {
+    if !state.background_supported {
+        return;
+    }
+    let handle = state.handle.clone();
+    std::thread::spawn(move || {
+        let blocked = login_item::status() == login_item::Status::RequiresApproval;
+        handle.update(move |state, _| state.background_blocked = blocked);
+    });
+}
+
+/// Switches whether mail keeps arriving while the app is closed. Off removes the
+/// login item and stops the agent; the app then follows HEY itself, as it does in
+/// a build with no agent.
+pub fn toggle_background_agent(state: &mut State) {
+    if !state.background_supported {
+        return;
+    }
+    state.background_agent = !state.background_agent;
+    let on = state.background_agent;
+    if let Some(cache) = &state.cache {
+        cache.set_setting(agent::SETTING, if on { "on" } else { "off" });
+    }
+    // The watch is started again either way: through the agent, which that
+    // starts, or on its own.
+    if state.watcher.is_some() {
+        stop_watch(state);
+        start_watch(state);
+    }
+    if on {
+        refresh_background_status(state);
+    } else {
+        state.background_blocked = false;
+        std::thread::spawn(|| {
+            let _ = login_item::unregister();
+            agent::quit();
+        });
+    }
 }
 
 pub fn handle_notification_click(state: &mut State, tx: &mut Tx, click: rune_notify::Click) {
@@ -781,35 +965,70 @@ pub fn check_auth_status(
 ) {
     std::thread::spawn(move || {
         let result = cli.auth_status();
-        handle.update(move |state, _| {
+        handle.update(move |state, tx| {
             if let Some(window) = window {
                 state.window = Some(window);
             }
             match result {
                 Ok(status) if status.authenticated => {
-                    if let Some(cache) = &state.cache {
-                        cache.set_scope(&status.scope());
-                    }
-                    state.account_seq = state.account_seq.wrapping_add(1);
-                    state.account_label = status
+                    let scope = status.scope();
+                    let label = status
                         .mail_account
                         .clone()
                         .or_else(|| status.install_id.clone());
+                    let resumed = state.resume.take();
+                    remember_session(state, &scope, label.as_deref());
+                    state.account_label = label;
                     state.startup_auth_failed = false;
-                    state.opening_mail = false;
                     state.error = None;
-                    state.screen = Screen::Mail;
-                    load_mail(state, false);
+                    match resumed {
+                        // The session startup picked up is the one signed in:
+                        // its Imbox is on screen or on its way there.
+                        Some(resume) if resume.scope == scope => {
+                            if let Some(page) = resume.page {
+                                finish_load(state, tx, Mailbox::Imbox, page, false);
+                            }
+                        }
+                        other => {
+                            // Another account signed in since: none of what
+                            // startup read is this one's.
+                            if other.is_some() {
+                                abandon_resume(state);
+                            }
+                            state.account_seq = state.account_seq.wrapping_add(1);
+                            state.opening_mail = false;
+                            state.screen = Screen::Mail;
+                            load_mail(state, false);
+                        }
+                    }
                     start_watch(state);
                     start_screener_poll(state);
                     fetch_senders_and_contacts(state);
                     refresh_drafts(state);
                 }
                 Ok(_) => {
+                    if state.resume.is_some() {
+                        abandon_resume(state);
+                    }
+                    forget_session(state);
+                    state.account_label = None;
                     state.startup_auth_failed = false;
                     state.opening_mail = false;
                     state.error = None;
                     state.screen = Screen::Onboarding;
+                }
+                // The CLI could not say, which is what offline looks like. With
+                // stored mail to read, reading goes on; the watch keeps trying
+                // and brings the app current when it connects.
+                Err(_) if state.resume.is_some() => {
+                    let page = state.resume.take().and_then(|resume| resume.page);
+                    if let Some(page) = page {
+                        finish_load(state, tx, Mailbox::Imbox, page, false);
+                    }
+                    start_watch(state);
+                    start_screener_poll(state);
+                    fetch_senders_and_contacts(state);
+                    refresh_drafts(state);
                 }
                 Err(error) => {
                     state.startup_auth_failed = true;
@@ -897,14 +1116,13 @@ pub fn start_login(state: &mut State) {
             state.auth_url = None;
             match result {
                 Ok(status) if status.authenticated => {
-                    if let Some(cache) = &state.cache {
-                        cache.set_scope(&status.scope());
-                    }
-                    state.account_seq = state.account_seq.wrapping_add(1);
-                    state.account_label = status
+                    let label = status
                         .mail_account
                         .clone()
                         .or_else(|| status.install_id.clone());
+                    remember_session(state, &status.scope(), label.as_deref());
+                    state.account_seq = state.account_seq.wrapping_add(1);
+                    state.account_label = label;
                     // A different HEY identity or account filter must never see
                     // the previous account's rows, thread, or live feed.
                     stop_watch(state);
@@ -939,8 +1157,12 @@ pub fn sign_out(state: &mut State) {
     state.show_settings = false;
     std::thread::spawn(move || {
         let result = cli.logout();
+        // The agent was following this account; it stops when it reads the
+        // sign-in again.
+        agent::reload();
         handle.update(move |state, _| {
             stop_watch(state);
+            forget_session(state);
             state.account_seq = state.account_seq.wrapping_add(1);
             state.screen = Screen::Onboarding;
             state.account_label = None;
@@ -1154,15 +1376,14 @@ pub fn switch_account(state: &mut State, target: String, display_name: String) {
             }
             match result {
                 Ok(status) => {
-                    if let Some(cache) = &state.cache {
-                        cache.set_scope(&status.scope());
-                    }
                     state.account_seq = state.account_seq.wrapping_add(1);
                     state.account_label = Some(if target == "all" {
                         status.mail_account.clone().unwrap_or(display_name.clone())
                     } else {
                         display_name.clone()
                     });
+                    let label = state.account_label.clone();
+                    remember_session(state, &status.scope(), label.as_deref());
                     for account in &mut state.accounts {
                         account.active = target == "all" || account.id == target;
                     }

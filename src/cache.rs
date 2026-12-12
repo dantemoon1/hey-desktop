@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, TransactionBehavior, params};
 
 use crate::hey::{BoxPage, Entry, Mailbox, Posting};
 
@@ -65,6 +65,9 @@ CREATE TABLE IF NOT EXISTS drafts (
 /// are dropped; settings and per-sender choices survive.
 const SCHEMA_VERSION: i64 = 7;
 
+/// How long a write waits for the other process to finish its own.
+const BUSY_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
 /// Threads nobody has opened for this long are dropped on startup.
 const THREAD_DAYS: &str = "-30 days";
 
@@ -109,6 +112,11 @@ impl CacheHandle {
     }
 
     fn prepare(connection: Connection) -> Self {
+        // The app and its background agent both write here. Write-ahead logging
+        // lets one read while the other writes, and a writer that finds the file
+        // busy waits its turn instead of silently losing the row.
+        let _ = connection.pragma_update(None, "journal_mode", "WAL");
+        let _ = connection.busy_timeout(BUSY_WAIT);
         let version: i64 = connection
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap_or(0);
@@ -134,6 +142,16 @@ impl CacheHandle {
     pub fn set_scope(&self, scope: &str) {
         if let Ok(mut current) = self.scope.lock() {
             *current = scope.to_owned();
+        }
+    }
+
+    /// A handle on the same database pinned to `scope`, whatever the original
+    /// handle is later pointed at. Work started for one account keeps writing to
+    /// that account's rows after the session moves on.
+    pub fn scoped(&self, scope: &str) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            scope: Arc::new(Mutex::new(scope.to_owned())),
         }
     }
 
@@ -404,7 +422,9 @@ fn write_snapshot(
     postings: &[Posting],
     next_page: Option<&str>,
 ) -> rusqlite::Result<()> {
-    let transaction = cache.connection.transaction()?;
+    let transaction = cache
+        .connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)?;
     transaction.execute(
         "DELETE FROM postings WHERE account = ?1 AND mailbox = ?2",
         params![account, mailbox.cli_name()],
@@ -441,7 +461,11 @@ fn append_page(
     mailbox: Mailbox,
     page: &BoxPage,
 ) -> rusqlite::Result<()> {
-    let transaction = cache.connection.transaction()?;
+    // Taking the write lock up front: a transaction that reads first and writes
+    // later fails outright when the other process wrote in between.
+    let transaction = cache
+        .connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)?;
     let mut position: i64 = transaction.query_row(
         "SELECT COALESCE(MAX(position), -1) + 1 FROM postings
          WHERE account = ?1 AND mailbox = ?2",
@@ -596,6 +620,19 @@ fn open_private_database(path: &Path) -> Option<Connection> {
     #[cfg(unix)]
     let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
     Connection::open(path).ok()
+}
+
+/// The private directory the cache lives in, where the background agent also
+/// keeps its socket and lock.
+pub fn data_dir() -> Option<PathBuf> {
+    let custom_path = std::env::var_os("HEY_DESKTOP_CACHE").is_some();
+    let dir = cache_path()?.parent()?.to_path_buf();
+    if custom_path {
+        fs::create_dir_all(&dir).ok()?;
+    } else {
+        create_private_dir(&dir)?;
+    }
+    Some(dir)
 }
 
 /// `HEY_DESKTOP_CACHE` overrides the file, for tests and for a throwaway cache.
@@ -779,6 +816,54 @@ mod tests {
 
         cache.set_scope("install-a:all");
         assert_eq!(cache.page(Mailbox::Imbox).unwrap().postings[0].id, 1);
+    }
+
+    #[test]
+    fn a_pinned_handle_keeps_its_account_when_the_session_moves_on() {
+        let cache = CacheHandle::in_memory();
+        cache.set_scope("install-a:all");
+        let pinned = cache.scoped("install-a:all");
+        cache.set_scope("install-b:all");
+
+        let posting = page(r#"{"postings": [{"id": 1, "topic_id": 11}]}"#).postings[0].clone();
+        pinned.put_posting(Mailbox::Imbox, &posting);
+        assert!(cache.page(Mailbox::Imbox).is_none());
+        assert_eq!(pinned.page(Mailbox::Imbox).unwrap().postings[0].id, 1);
+    }
+
+    #[test]
+    fn the_app_and_the_agent_write_the_same_file() {
+        let dir = std::env::temp_dir().join(format!("hey-cache-shared-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cache.db");
+        let app = CacheHandle::prepare(open_private_database(&path).unwrap());
+        let agent = CacheHandle::prepare(open_private_database(&path).unwrap());
+
+        app.store_page(
+            Mailbox::Imbox,
+            &page(r#"{"postings": [{"id": 1, "topic_id": 11}], "next_page": "p2"}"#),
+        );
+        // Mail the agent heard arrive goes on top of the list the app stored.
+        let arrived = page(r#"{"postings": [{"id": 2, "topic_id": 22}]}"#).postings[0].clone();
+        agent.put_posting(Mailbox::Imbox, &arrived);
+        app.append_page(
+            Mailbox::Imbox,
+            &page(r#"{"postings": [{"id": 3, "topic_id": 33}]}"#),
+        );
+
+        let ids = |cache: &CacheHandle| -> Vec<i64> {
+            cache
+                .page(Mailbox::Imbox)
+                .unwrap()
+                .postings
+                .iter()
+                .map(|posting| posting.id)
+                .collect()
+        };
+        assert_eq!(ids(&app), [2, 1, 3]);
+        assert_eq!(ids(&agent), [2, 1, 3]);
+        drop((app, agent));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

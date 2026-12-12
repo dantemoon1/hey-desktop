@@ -283,6 +283,23 @@ pub(crate) fn settings_overlay(state: &State, k: &'static Kit) -> El {
                 state.dock_badge,
                 toggle_dock_badge,
             ));
+            if state.background_supported {
+                rows = rows.child(toggle_row(
+                    "setting-background",
+                    "Run in background",
+                    state.background_agent,
+                    toggle_background_agent,
+                ));
+                if state.background_agent && state.background_blocked {
+                    rows = rows.child(
+                        text("Switched off in macOS System Settings › Login Items.")
+                            .font(k.ty.small)
+                            .color(c.text_faint)
+                            .pt(4.0)
+                            .pb(6.0),
+                    );
+                }
+            }
             if state.updater.is_some() {
                 rows = rows.child(toggle_row(
                     "setting-auto-updates",
